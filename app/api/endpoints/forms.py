@@ -41,10 +41,80 @@ from app.api.controllers.mail import send_response_answers_email
 from app.redis_client import redis_client
 from app.database import get_db
 from app.models import Answer, AnswerHistory, ApprovalStatus, CategoryApproval, FormatType, Form, FormAnswer, FormAnswerEditor, FormApproval, FormApprovalNotification, FormCategory, FormCloseConfig, FormModerators, FormMovimientos, FormQuestion, FormSchedule, FormTemplate, GenericActivity, GenericActivityForm, GenericActivityFormLink, PalabrasClave, Profile, ProfileCategory, ProfileForm, ProfileUser, Question, QuestionTableRelation, QuestionType, RelationQuestionRule, Response, ResponseApproval, ResponseStatus, TemplateScope, User, UserType
-from app.crud import  _extract_style_config, _serialize_answers, add_category_approver, analyze_form_relations, apply_template_service, bulk_save_category_approvers, check_form_data, create_form, add_questions_to_form, create_form_category, create_form_movimiento, create_form_schedule, create_response_approval, create_template_service, delete_form, delete_form_category, delete_template_service, fetch_completed_forms_by_user, fetch_completed_forms_with_all_responses, fetch_form_questions, fetch_form_users, generate_excel_with_repeaters, get_all_categories_with_approvers, get_all_form_movimientos_basic, get_all_forms, get_all_forms_paginated, get_all_user_responses_by_form_id_improved, get_categories_by_parent, get_category_approvals, get_category_path, get_category_tree, get_form, get_form_id_users, get_form_responses_data, get_form_with_full_responses, get_forms, get_forms_by_approver, get_forms_by_user, get_forms_by_user_summary, get_forms_pending_approval_for_user, get_moderated_forms_by_answers, get_next_mandatory_approver, get_notifications_for_form, get_questions_and_answers_by_form_id, get_questions_and_answers_by_form_id_and_user, get_response_approval_status, get_response_details_logic, get_template_detail_service, get_unanswered_forms_by_user, get_user_responses_data, invalidate_form_cache, link_moderator_to_form, link_question_to_form, list_templates_service, move_category, process_regisfacial_answer, remove_category_approver, remove_moderator_from_form, remove_question_from_form, save_form_approvals, search_forms_by_user, send_rejection_email_to_all, sync_form_approvals_from_category, toggle_form_status, update_category_approver, update_form_category_1, update_form_design_service, update_notification_status, update_response_approval_status, update_template_service, update_form_movimiento
-from app.schemas import AlertMessageRequest, AnswerEditorsConfigOut, AnswerEditorsConfigUpdate, AnswerEditorUserOut, CategoryApprovalBulkSave, CategoryApprovalCreate, CategoryApprovalResponse, CategoryApprovalUpdate, FormAnswerCreate, FormBaseUser, FormCategoryCreate, FormCategoryMove, FormCategoryResponse, FormCategoryTreeResponse, FormCategoryUpdate, FormCategoryWithFormsResponse, FormCloseConfigCreate, FormCloseConfigOut, FormCreate, FormDesignUpdate, FormDraftUpdate, FormMovimientoBase, FormMovimientoResponse, FormResponse, FormResponseBitacora, FormScheduleCreate, FormScheduleOut, FormStatusUpdate, FormTemplateCreate, FormTemplateDetail, FormTemplateResponse, FormTemplateUpdate, NotificationCreate, NotificationsByFormResponse_schema, QuestionAdd, FormBase, QuestionIdsRequest, RelatedAnswerRequest, ResponseApprovalCreate, SendResponseEmailRequest, UpdateFormBasicInfo, UpdateFormCategory, UpdateNotifyOnSchema, UpdateResponseApprovalRequest
+from app.crud import (
+    _extract_style_config,
+    _serialize_answers,
+    add_category_approver,
+    analyze_form_relations,
+    apply_template_service,
+    bulk_save_category_approvers,
+    check_form_data,
+    create_form,
+    add_questions_to_form,
+    create_form_category,
+    create_form_movimiento,
+    create_form_schedule,
+    create_template_service,
+    delete_form,
+    delete_form_category,
+    delete_template_service,
+    fetch_completed_forms_by_user,
+    fetch_completed_forms_with_all_responses,
+    fetch_form_questions,
+    fetch_form_users,
+    generate_excel_with_repeaters,
+    get_all_categories_with_approvers,
+    get_all_form_movimientos_basic,
+    get_all_forms,
+    get_all_forms_paginated,
+    get_all_user_responses_by_form_id_improved,
+    get_categories_by_parent,
+    get_category_approvals,
+    get_category_tree,
+    get_form,
+    get_form_id_users,
+    get_form_responses_data,
+    get_form_with_full_responses,
+    get_forms,
+    get_forms_by_approver,
+    get_forms_by_user,
+    get_forms_by_user_summary,
+    get_forms_pending_approval_for_user,
+    get_next_mandatory_approver,
+    get_notifications_for_form,
+    get_questions_and_answers_by_form_id,
+    get_questions_and_answers_by_form_id_and_user,
+    get_response_approval_status,
+    get_response_details_logic,
+    get_template_detail_service,
+    get_unanswered_forms_by_user,
+    get_user_responses_data,
+    invalidate_form_cache,
+    link_moderator_to_form,
+    link_question_to_form,
+    list_templates_service,
+    move_category,
+    process_regisfacial_answer,
+    remove_category_approver,
+    remove_moderator_from_form,
+    remove_question_from_form,
+    save_form_approvals,
+    search_forms_by_user,
+    send_rejection_email_to_all,
+    sync_form_approvals_from_category,
+    toggle_form_status,
+    update_category_approver,
+    update_form_category_1,
+    update_form_design_service,
+    update_notification_status,
+    update_response_approval_status,
+    update_template_service,
+    update_form_movimiento,
+)
+from app.schemas import AlertMessageRequest, AnswerEditorsConfigOut, AnswerEditorsConfigUpdate, AnswerEditorUserOut, CategoryApprovalBulkSave, CategoryApprovalCreate, CategoryApprovalResponse, CategoryApprovalUpdate, FormAnswerCreate, FormBaseUser, FormCategoryCreate, FormCategoryMove, FormCategoryResponse, FormCategoryTreeResponse, FormCategoryUpdate, FormCategoryWithFormsResponse, FormCloseConfigCreate, FormCloseConfigOut, FormCreate, FormDesignUpdate, FormDraftUpdate, FormMovimientoBase, FormMovimientoResponse, FormResponse, FormResponseBitacora, FormScheduleCreate, FormScheduleOut, FormStatusUpdate, FormTemplateCreate, FormTemplateDetail, FormTemplateResponse, FormTemplateUpdate, NotificationCreate, NotificationsByFormResponse_schema, QuestionAdd, FormBase, QuestionIdsRequest, RelatedAnswerRequest, SendResponseEmailRequest, UpdateFormBasicInfo, UpdateFormCategory, UpdateNotifyOnSchema, UpdateResponseApprovalRequest
 from app.core.security import get_current_user, require_roles
 from app.core import cache_listas
+from app.core.uploads import UPLOAD_HEAD, detect_upload_type, save_upload_limited
 from app.core import field_access, response_scope
 from io import BytesIO
 import pandas as pd
@@ -203,7 +273,6 @@ def create_form_endpoint(
     # Los listados de formatos en caché cambiaron.
     cache_listas.invalidar()
     return creado
-
 
 
 # ── F2 (SM-F2-02): creación ATÓMICA de formato ──────────────────────────────
@@ -423,27 +492,6 @@ def list_templates(
     return list_templates_service(db, current_user.id, id_category, search, scope, skip, limit)
 
 
-@router.get("/form-templates/categories")
-def list_template_categories(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """Devuelve todas las categorías disponibles (las mismas de formularios)."""
-
-    categories = db.query(FormCategory).order_by(FormCategory.order, FormCategory.name).all()
-    return [
-        {
-            "id": cat.id,
-            "name": cat.name,
-            "description": cat.description,
-            "icon": cat.icon,
-            "color": cat.color,
-            "parent_id": cat.parent_id,
-        }
-        for cat in categories
-    ]
-
-
 @router.get("/form-templates/{template_id}", response_model=FormTemplateDetail)
 def get_template(
     template_id: int,
@@ -521,9 +569,10 @@ def add_questions_to_form_endpoint(
 
 @router.get("/all")
 def get_all_forms_endpoint(
+    detalle: bool = Query(False, description="true = respuesta completa de antes (preguntas, diseño y respuestas de cada formato)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
-):   
+):
     """
     Obtener todos los formularios del usuario autenticado.
 
@@ -537,6 +586,31 @@ def get_all_forms_endpoint(
     Returns:
         list: Lista de objetos con los datos de todos los formularios del usuario.
     """
+    # Auditoría 20-nov #13: la versión completa arma, por cada formato, su
+    # diseño, sus preguntas con opciones y las respuestas del usuario (10 s y
+    # 4 MB con SFI). Ningún listado de la web la usa y sus clientes (ArIA)
+    # solo leen id y título, así que por defecto va la versión liviana, en una
+    # sola consulta. `?detalle=true` conserva la respuesta de siempre.
+    if not detalle:
+        filas = (
+            db.query(Form.id, Form.description, Form.created_at, Form.user_id,
+                     Form.title, Form.format_type)
+            .filter(Form.user_id == current_user.id)
+            .order_by(Form.id)
+            .all()
+        )
+        return [
+            {
+                "id": f.id,
+                "description": f.description,
+                "created_at": f.created_at.isoformat() if f.created_at else None,
+                "user_id": f.user_id,
+                "title": f.title,
+                "format_type": f.format_type.name if f.format_type else None,
+            }
+            for f in filas
+        ]
+
     # Obtener todos los form_ids del usuario
     user_forms = db.query(Form.id).filter(Form.user_id == current_user.id).all()
     
@@ -582,45 +656,6 @@ def get_forms_list(
 # Debe estar ANTES de /{form_id} para que FastAPI no capture "dependency-map"
 # como un form_id.
 # ═══════════════════════════════════════════════════════════════════════════════
-
-@router.get("/dependency-map")
-def get_dependency_map(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
-):
-    """
-    Grafo de dependencias entre formatos.
-
-    Usa el extractor completo (guía v3 §11) y traduce al formato que
-    FormatMap.tsx espera (nodes con deps[], edges con from/to/type).
-    """
-    from app.services.relation_extractor import extract_relations
-
-    result = extract_relations(db)
-
-    # Traducir edges al formato legacy del frontend
-    type_map = {"dato": "data", "aprob": "approval"}
-    legacy_edges = []
-    seen = set()
-    for e in result["edges"]:
-        etype = type_map.get(e["clase"], "data")
-        if e["fuente"] == "filter_condition":
-            etype = "filter"
-        key = (e["de"], e["a"], etype)
-        if key not in seen:
-            seen.add(key)
-            legacy_edges.append({"from": e["de"], "to": e["a"], "type": etype})
-
-    categories = {
-        k: {"name": v["name"], "color": v["color"]}
-        for k, v in result["categories"].items()
-    }
-
-    return {
-        "nodes": result["nodes"],
-        "edges": legacy_edges,
-        "categories": categories,
-    }
 
 
 @router.get("/dependency-map/full")
@@ -1814,95 +1849,6 @@ def get_form_questions(
     return questions_response
 
 
-@router.get("/{form_id}/responses/user")
-def get_user_responses(
-    form_id: int,
-    response_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Obtener solo las respuestas del usuario autenticado filtradas por response_id.
-    
-    Este endpoint usa caché porque las respuestas del usuario no cambian con frecuencia.
-    Optimizado para ser ultra-ligero y rápido.
-    
-    Args:
-        form_id (int): ID del formulario
-        response_id (int): ID de la respuesta específica
-        
-    Returns:
-        dict: Respuestas del usuario al formulario
-    """
-    # PASO 1: Verificar caché Redis
-    cache_key = f"user_responses:{form_id}:{response_id}:{current_user.id}"
-    cached = redis_client.get(cache_key)
-    
-    if cached:
-        logger.info(f"✅ Cache HIT: {cache_key}")
-        return cached
-    
-    # PASO 2: Consultar BD (con joinedload optimizado + filtro por response_id)
-    logger.error(f"❌ Cache MISS: {cache_key}")
-    
-    responses = (
-        db.query(Response)
-        .filter(
-            Response.form_id == form_id,
-            Response.id == response_id,
-            Response.user_id == current_user.id
-        )
-        .options(joinedload(Response.answers))
-        .all()
-    )
-    
-    if not responses:
-        raise HTTPException(
-            status_code=404, 
-            detail="No se encontró la respuesta especificada"
-        )
-    
-    # PASO 3: Obtener preguntas UNA VEZ (para procesar regisfacial)
-    questions = db.query(Question).filter(
-        Question.id.in_([
-            answer.question_id 
-            for response in responses 
-            for answer in response.answers
-        ])
-    ).all()
-    questions_map = {q.id: q for q in questions}
-    
-    # PASO 4: Procesar respuestas (incluyendo regisfacial)
-    result = []
-    for response in responses:
-        response_data = {
-            "id": response.id,
-            "form_id": response.form_id,
-            "submitted_at": response.submitted_at.isoformat() if response.submitted_at else None,
-            "status": response.status if hasattr(response, 'status') else "completed",
-            "answers": []
-        }
-        
-        for answer in response.answers:
-            question = questions_map.get(answer.question_id)
-            answer_text = answer.answer_text
-            
-            # Procesar regisfacial
-            if question and question.question_type == "regisfacial":
-                answer_text = process_regisfacial_answer(answer_text, "regisfacial")
-            
-            response_data["answers"].append({
-                "question_id": answer.question_id,
-                "answer_text": answer_text
-            })
-        
-        result.append(response_data)
-    
-    # PASO 5: Guardar en Redis (TTL: 1 hora - raramente cambia)
-    redis_client.set(cache_key, result, ttl=3600)
-    
-    return result
-
 @router.get("/{form_id}/has-responses")
 def check_form_responses(form_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
@@ -2166,38 +2112,6 @@ async def update_form_questions(
         raise HTTPException(status_code=500, detail="No se pudo procesar la solicitud")
     
     
-@router.get("/emails/all-emails")
-def get_all_emails(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Obtiene todos los correos electrónicos de los usuarios registrados.
-
-    Este endpoint recupera todos los correos electrónicos de los usuarios en la base de datos
-    y los devuelve como una lista. No requiere autenticación, pero dependiendo del caso de uso
-    se recomienda proteger este endpoint para evitar exposición de datos sensibles.
-
-    Args:
-        db (Session): Sesión de la base de datos, inyectada automáticamente por FastAPI.
-
-    Returns:
-        dict: Un diccionario con la clave `"emails"` que contiene una lista de correos electrónicos.
-
-    Ejemplo de respuesta:
-    {
-        "emails": [
-            "usuario1@example.com",
-            "usuario2@example.com",
-            ...
-        ]
-    }
-    """
-    
-    emails = db.query(User.email).all()
-    return {"emails": [email[0] for email in emails]}
-
-
 
 
 @router.post("/form_schedules/")
@@ -2795,7 +2709,6 @@ def get_form_questions(form_id: int, db: Session = Depends(get_db),current_user:
     return fetch_form_questions(form_id, db)
 
 
-
 @router.post("/{form_id}/questions/{question_id}")
 def add_question_to_form(form_id: int, question_id: int, db: Session = Depends(get_db),current_user: User = Depends(get_current_user)):
     """
@@ -2993,17 +2906,6 @@ def create_form_answer(
         }
     }
 
-@router.post("/forms-by-answers/", response_model=List[FormResponse])
-def get_forms_by_answers(
-    answer_ids: List[int], 
-    db: Session = Depends(get_db), 
-    current_user: dict = Depends(get_current_user)
-):
-    """
-    Endpoint que obtiene los formularios asociados a respuestas y verifica si el usuario es moderador de ellos.
-    """
-    forms = get_moderated_forms_by_answers(answer_ids, current_user.id, db)
-    return forms
 
 @router.get("/{form_id}/questions-answers/excel")
 def download_questions_answers_excel(
@@ -3093,38 +2995,6 @@ def download_forms_list_excel(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=listado_formatos.xlsx"},
-    )
-
-
-@router.get("/{form_id}/answers/excel/all-users")
-def download_questions_answers_excel_all_users(
-    form_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
-):
-
-    """
-    Genera un archivo Excel con las preguntas y respuestas de un formulario específico.
-    Ruta alternativa para uso en emails automáticos.
-    """
-    if current_user is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User not authenticated"
-        )
-    data = get_questions_and_answers_by_form_id(db, form_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Formulario no encontrado")
-
-    df = pd.DataFrame(data["data"])
-    output = BytesIO()
-    df.to_excel(output, index=False, sheet_name="Respuestas")
-    output.seek(0)
-
-    return StreamingResponse(
-        output,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=Formulario_{form_id}_respuestas.xlsx"}
     )
 
 
@@ -3531,7 +3401,6 @@ def get_form_schedules(form_id: int, user_id: int, db: Session = Depends(get_db)
         return schedules
 
 
-
 @router.get("/{form_id}/questions-answers/excel/all-users")
 def download_all_user_responses_excel(
     form_id: int,
@@ -3705,83 +3574,6 @@ def get_unanswered_forms(
     except Exception as e:
         raise HTTPException(status_code=500, detail="No se pudo procesar la solicitud")
 
-@router.get("/responses/by-user/")
-def get_responses_by_user_and_form(
-    form_id: int,
-    user_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Obtiene todas las Responses junto con sus Answers basado en form_id y user_id específicos.
-    Requiere permisos de administrador o autorización adecuada.
-    """
-    # SECURITY (IDOR C-1): antes solo exigía autenticación (`if current_user is
-    # None` es código muerto: get_current_user ya lanza 401), por lo que
-    # cualquiera podía leer las respuestas de OTRO usuario pasando su user_id.
-    # Ahora: admin/creator pueden consultar a cualquiera; un usuario normal solo
-    # puede leer sus propias respuestas.
-    if (
-        current_user.user_type not in {UserType.admin, UserType.creator}
-        and user_id != current_user.id
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No autorizado para consultar respuestas de otro usuario",
-        )
-
-
-    stmt = (
-        select(Response)
-        .where(Response.form_id == form_id, Response.user_id == user_id)
-        .options(
-            joinedload(Response.answers).joinedload(Answer.question)
-        )
-    )
-
-    results = db.execute(stmt).unique().scalars().all()
-
-    if not results:
-        raise HTTPException(status_code=404, detail="No se encontraron respuestas")
-
-    return results
-
-@router.post("/create/response_approval_endpoint", status_code=status.HTTP_201_CREATED)
-def create_response_approval_endpoint(
-    data: ResponseApprovalCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Crea un nuevo registro de aprobación de respuesta.
-
-    Este endpoint recibe los datos necesarios para crear un registro en la tabla `ResponseApproval`
-    y lo almacena en la base de datos.
-
-    Parámetros:
-    ----------
-    data : ResponseApprovalCreate
-        Objeto que contiene los datos requeridos para crear la aprobación.
-    db : Session
-        Sesión activa de la base de datos (inyectada automáticamente por FastAPI).
-
-    Retorna:
-    -------
-    ResponseApproval
-        Objeto creado de tipo ResponseApproval.
-
-    Excepciones:
-    -----------
-    HTTPException (400):
-        Si ocurre un error durante la creación del registro, se retorna una excepción con el mensaje de error.
-    """
-
-    try:
-        return create_response_approval(db, data)
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="No se pudo procesar la solicitud")
-    
 
 @router.get("/user/assigned-forms-with-responses")
 def get_forms_to_approve( db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
@@ -4514,17 +4306,6 @@ async def upload_logo(file: UploadFile = File(...),current_user: User = Depends(
     return JSONResponse(content={"message": "Imagen subida correctamente", "path": final_path})
 
 
-@router.get("/get-logo/")
-def get_logo(current_user: User = Depends(get_current_user)):
-    # SECURITY (ID-017): usar helper que solo sirve logo.{png,jpg,jpeg}.
-    resolved = _resolve_logo_path()
-    if resolved is None:
-        raise HTTPException(status_code=404, detail="Logo no encontrado.")
-    filepath, filename, media_type = resolved
-    return FileResponse(filepath, media_type=media_type, filename=filename)
-
-
-
 # ============================================================
 # SECURITY EXCEPTION (ID-005) — Endpoints PÚBLICOS sin auth.
 # Cubre: GET /public-logo/, GET /public-logo/exists, HEAD /public-logo/
@@ -4733,33 +4514,6 @@ def get_by_parent_endpoint(
         result.append(cat_dict)
 
     return result
-
-# Obtener una categoría específica
-@router.get("/categories/{category_id}", response_model=FormCategoryResponse)
-def get_category_endpoint(
-    category_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    category = db.query(FormCategory).filter(FormCategory.id == category_id).first()
-    if not category:
-        raise HTTPException(status_code=404, detail="Categoría no encontrada")
-    
-    forms_count = db.query(func.count(Form.id)).filter(Form.id_category == category_id).scalar()
-    response = FormCategoryResponse.from_orm(category)
-    response.forms_count = forms_count
-    response.children_count = len(category.children)
-    
-    return response
-
-# Obtener ruta/breadcrumb de una categoría
-@router.get("/categories/{category_id}/path", response_model=List[FormCategoryResponse])
-def get_path_endpoint(
-    category_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    return get_category_path(db, category_id)
 
 # Actualizar categoría
 @router.put("/categories/{category_id}", response_model=FormCategoryResponse)
@@ -5414,6 +5168,7 @@ def get_forms_by_question(question_id: int, db: Session = Depends(get_db), curre
 
 
 INSTRUCTIVOS_FOLDER = "./form_instructivos"
+MAX_INSTRUCTIVO_SIZE = 50 * 1024 * 1024  # 50 MB: los instructivos pueden ser video
 os.makedirs(INSTRUCTIVOS_FOLDER, exist_ok=True)
 ALLOWED_UPLOAD_DIR = os.path.realpath(INSTRUCTIVOS_FOLDER)
 # ==================== SUBIR INSTRUCTIVO ====================
@@ -5489,37 +5244,49 @@ async def upload_form_instructivos(
         # 6. Procesar cada archivo
         new_instructivos = []
         uploaded_files_info = []
+        rejected_files = []
 
         for idx, (file, description) in enumerate(zip(files, descriptions_list)):
             # Validar que el archivo no esté vacío
             if not file.filename:
                 continue
 
+            # Auditoría 20-nov #9: tipo real por magic bytes (documentos, imágenes,
+            # Office y video), la extensión sale de ahí y no del nombre del
+            # cliente, y se escribe por trozos con tope de 50 MB.
+            head = await file.read(UPLOAD_HEAD)
+            detected = detect_upload_type(head, file.filename, extras=True)
+            if detected is None:
+                rejected_files.append({"name": file.filename, "reason": "Tipo de archivo no permitido"})
+                continue
+            mime, file_extension = detected
+
             try:
                 # Generar nombre único para el archivo
-                file_extension = os.path.splitext(file.filename)[1]
                 unique_filename = f"instructivo_{form_id}_{uuid.uuid4()}{file_extension}"
                 file_path = os.path.join(INSTRUCTIVOS_FOLDER, unique_filename)
-                
+
                 # Guardar el archivo
-                content = await file.read()
-                with open(file_path, "wb") as f:
-                    f.write(content)
-                
+                try:
+                    size = await save_upload_limited(file, file_path, head, MAX_INSTRUCTIVO_SIZE)
+                except HTTPException as he:
+                    rejected_files.append({"name": file.filename, "reason": he.detail})
+                    continue
+
                 # Crear objeto de instructivo
                 instructivo_obj = {
                     "url": file_path,
                     "description": description.strip() if description else "Sin descripción",
                     "original_name": file.filename,
-                    "file_type": file.content_type or "unknown",
-                    "size": len(content)
+                    "file_type": mime,
+                    "size": size
                 }
-                
+
                 new_instructivos.append(instructivo_obj)
                 uploaded_files_info.append({
                     "name": file.filename,
-                    "size": len(content),
-                    "type": file.content_type
+                    "size": size,
+                    "type": mime
                 })
                 
                 logger.info(f"✅ Archivo {idx + 1} guardado: {file_path}")
@@ -5528,6 +5295,13 @@ async def upload_form_instructivos(
                 # Si falla la subida de un archivo, continuar con los demás
                 logger.error(f"⚠️ Error al subir archivo {file.filename}: {str(e)}")
                 continue
+
+        if rejected_files and not new_instructivos:
+            raise HTTPException(
+                status_code=415,
+                detail="No se subió ningún instructivo: "
+                + "; ".join(f"{r['name']} ({r['reason']})" for r in rejected_files),
+            )
 
         # 7. Combinar instructivos existentes con los nuevos
         all_instructivos = existing_instructivos + new_instructivos
@@ -5543,6 +5317,7 @@ async def upload_form_instructivos(
             "uploaded_count": len(new_instructivos),
             "total_instructivos": len(all_instructivos),
             "uploaded_files": uploaded_files_info,
+            "rejected_files": rejected_files,
             "all_instructivos": all_instructivos
         }
 
@@ -7440,16 +7215,6 @@ def get_form_diligenciar_context(
             "avg_days": my_avg_days,
         },
     }
-
-
-
-
-
-
-
-
-
-
 
 
 def _parse_column_filters(raw):

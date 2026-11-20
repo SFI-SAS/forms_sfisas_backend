@@ -15,12 +15,47 @@ from fastapi.params import Query
 from pydantic import BaseModel, Field
 from pymysql import IntegrityError
 from sqlalchemy import String, cast, distinct, exists, func, or_, select, text
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload, load_only
 from typing import List, Optional
 from app.database import get_db
-from app.models import Answer, Response, Form, FormQuestion, Question, QuestionCategory, QuestionFilterCondition, QuestionLocationRelation, QuestionTableRelation, QuestionType, RelationQuestionRule, User, UserType
-from app.crud import  _con_pregunta_relacionada, create_question_table_relation_logic, update_question_table_relation_logic, delete_question_table_relation_logic, delete_question_from_db, get_answers_by_question, get_answers_by_question_id, get_filtered_questions, get_question_by_id_with_category, get_questions_by_category_id, get_related_or_filtered_answers_optimized, get_related_or_filtered_answers_with_forms, get_unrelated_questions, update_question, get_questions, get_question_by_id, create_options, get_options_by_question_id
-from app.schemas import AnswerByQuestionResponse, AnswerSchema, DetectSelectRelationsRequest, QuestionCategoryCreate, QuestionCategoryOut, QuestionCreate, QuestionLocationRelationCreate, QuestionLocationRelationOut, QuestionTableRelationCreate, QuestionTableRelationUpdate, QuestionUpdate, QuestionResponse, OptionResponse, OptionCreate, QuestionUpdatePayload, QuestionWithCategory, RelationQuestionRuleCreate, RelationQuestionRuleResponse, UpdateQuestionCategory
+from app.models import Answer, Response, Form, FormQuestion, Question, QuestionCategory, QuestionLocationRelation, QuestionTableRelation, QuestionType, RelationQuestionRule, User, UserType
+from app.crud import (
+    _con_pregunta_relacionada,
+    create_question_table_relation_logic,
+    update_question_table_relation_logic,
+    delete_question_table_relation_logic,
+    delete_question_from_db,
+    get_answers_by_question_id,
+    get_filtered_questions,
+    get_question_by_id_with_category,
+    get_questions_by_category_id,
+    get_related_or_filtered_answers_optimized,
+    get_unrelated_questions,
+    update_question,
+    get_questions,
+    get_question_by_id,
+    create_options,
+    get_options_by_question_id,
+)
+from app.schemas import (
+    DetectSelectRelationsRequest,
+    QuestionCategoryCreate,
+    QuestionCategoryOut,
+    QuestionCreate,
+    QuestionLocationRelationCreate,
+    QuestionLocationRelationOut,
+    QuestionTableRelationCreate,
+    QuestionTableRelationUpdate,
+    QuestionUpdate,
+    QuestionResponse,
+    OptionResponse,
+    OptionCreate,
+    QuestionUpdatePayload,
+    QuestionWithCategory,
+    RelationQuestionRuleCreate,
+    RelationQuestionRuleResponse,
+    UpdateQuestionCategory,
+)
 from app.core.security import get_current_user, require_roles
 from app.core import cache_listas
 
@@ -108,6 +143,13 @@ def check_answer_exists(
         if _normalize_answer_value(r.answer_text) == norm:
             return {"exists": True, "response_id": r.response_id}
     return {"exists": False}
+
+
+# Formatos vinculados a cada pregunta: en consulta aparte y solo id + título
+# (lo único que pide FormBasicInfo). Con joinedload viajaba la fila completa
+# del formato —form_design incluido— repetida por cada pregunta suya
+# (auditoría 20-nov #13).
+_FORMS_LIVIANOS = selectinload(Question.forms).load_only(Form.id, Form.title)
 
 
 @router.get("/forms/available")
@@ -341,7 +383,7 @@ def search_questions(
 
     consulta = db.query(Question).options(
         joinedload(Question.category),
-        joinedload(Question.forms),
+        _FORMS_LIVIANOS,
     )
 
     if question_type:
@@ -441,7 +483,7 @@ def get_picker_questions(
     """
     query = db.query(Question).options(
         joinedload(Question.category),
-        joinedload(Question.forms),
+        _FORMS_LIVIANOS,
     )
 
     if sin_formato:
@@ -718,53 +760,6 @@ def delete_question(question_id: int, db: Session = Depends(get_db), current_use
     return borrada
 
 
-@router.get("/{question_id}/answers", response_model=List[AnswerSchema])
-def get_question_answers(question_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """
-    Obtiene todas las respuestas asociadas a una pregunta específica.
-
-    Este endpoint permite recuperar las respuestas que han sido registradas para una pregunta específica,
-    identificada por su `question_id`. El usuario debe estar autenticado para acceder a la información.
-
-    Parámetros:
-    -----------
-    question_id : int
-        ID de la pregunta cuyas respuestas se desean consultar.
-
-    db : Session
-        Sesión activa de base de datos, proporcionada por `get_db`.
-
-    current_user : User
-        Usuario autenticado mediante `get_current_user`.
-
-    Retorna:
-    --------
-    List[AnswerSchema]:
-        Lista de respuestas correspondientes a la pregunta.
-
-    Lanza:
-    ------
-    HTTPException:
-        - 403: Si el usuario no está autenticado.
-        - 403: Si ocurre un error o no se encuentran respuestas (se podría cambiar a 404 si prefieres más precisión).
-    """
-    try:
-        if current_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="User does not have permission to get options"
-            )
-        else: 
-            answers = get_answers_by_question(db, question_id)
-
-            return answers
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No se encontraron respuestas para esta pregunta"
-        )
         
 @router.get("/unrelated_questions/{form_id}")
 def get_unrelated_questions_endpoint(
@@ -795,7 +790,6 @@ def get_unrelated_questions_endpoint(
     """
     unrelated_questions = get_unrelated_questions(db, form_id)
     return unrelated_questions
-
 
 
 @router.get("/filtered")
@@ -989,70 +983,6 @@ def delete_question_table_relation(
     }
 
 
-@router.get("/question-table-relation/answers/all")
-def get_all_related_answers(
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Obtiene todas las respuestas dinámicas relacionadas o filtradas para todas las preguntas.
-    
-    Este endpoint procesa todas las preguntas que tienen relaciones de tabla o condiciones de filtro,
-    retornando la información completa de formularios y respuestas para cada una.
-
-    Retorna:
-    --------
-    dict:
-        Diccionario con el campo:
-        - `questions` (List[dict]): lista de todas las preguntas con sus relaciones, cada una contiene:
-            - `question_id` (int): ID de la pregunta
-            - `source` (str): origen de los datos
-            - `data` (List[dict]): lista de respuestas únicas
-            - `forms` (List[dict]): formularios completos con sus respuestas
-            - `related_question` (dict): información de la pregunta relacionada (si aplica)
-            - `correlations` (dict): mapa de correlaciones entre respuestas
-    """
-    
-    # Obtener todas las preguntas que tienen relaciones o condiciones
-    relations = db.query(QuestionTableRelation).all()
-    conditions = db.query(QuestionFilterCondition).all()
-    
-    # Crear un conjunto de question_ids únicos
-    question_ids = set()
-    
-    # Agregar IDs de relaciones
-    for relation in relations:
-        question_ids.add(relation.question_id)
-    
-    # Agregar IDs de condiciones
-    for condition in conditions:
-        question_ids.add(condition.filtered_question_id)
-    
-    # Procesar cada pregunta
-    all_questions_data = []
-    
-    for question_id in question_ids:
-        try:
-            question_data = get_related_or_filtered_answers_with_forms(db, question_id)
-            
-            # Agregar el question_id al resultado
-            all_questions_data.append({
-                "question_id": question_id,
-                **question_data
-            })
-        except HTTPException as e:
-            # Si hay error con una pregunta específica, continuar con las demás
-            logger.error(f"Error procesando pregunta {question_id}: {e.detail}")
-            continue
-        except Exception as e:
-            logger.error(f"Error inesperado procesando pregunta {question_id}: {str(e)}")
-            continue
-    
-    return {
-        "total_questions": len(all_questions_data),
-        "questions": all_questions_data
-    }
-
 # Endpoint actualizado
 @router.get("/question-table-relation/files/{question_id}")
 def get_file_answers(
@@ -1196,7 +1126,6 @@ def get_related_answers(
     )
 
 
-
 @router.post("/location-relation", status_code=201)
 def create_location_relation(
     relation: QuestionLocationRelationCreate,
@@ -1318,7 +1247,6 @@ def get_all_categories(
     # Solo las categorías raíz (padre None)
     root_categories = db.query(QuestionCategory).filter(QuestionCategory.parent_id == None).all()
     return root_categories
-
 
 
 @router.delete("/categories/{category_id}", status_code=204)
@@ -1617,20 +1545,6 @@ def detect_select_relations(
         "autocomplete_groups": autocomplete_groups
     }
 
-
-@router.get(
-    "/questions/{question_id}/answers",
-    response_model=List[AnswerByQuestionResponse]
-)
-def get_answers_by_question(
-    question_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-
-    answers = get_answers_by_question_id(db, question_id)
-
-    return answers
 
 @router.post(
     "/relation-question-rule",

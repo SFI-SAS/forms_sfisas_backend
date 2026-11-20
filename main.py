@@ -28,11 +28,20 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 logger = logging.getLogger(__name__)
 
+# /docs, /redoc y /openapi.json solo en desarrollo: en producción entregaban
+# sin sesión el mapa completo de rutas y esquemas. Mismo criterio (ENV) que
+# create_all y el CORS de localhost más abajo.
+import os
+_DOCS_ABIERTOS = os.getenv("ENV") == "development"
+
 app = FastAPI(
     title="Safemetrics Forms API",
     version="1.0.0",
     description="API para gestión de formularios",
-    openapi_version="3.1.0"
+    openapi_version="3.1.0",
+    docs_url="/docs" if _DOCS_ABIERTOS else None,
+    redoc_url="/redoc" if _DOCS_ABIERTOS else None,
+    openapi_url="/openapi.json" if _DOCS_ABIERTOS else None,
 )
 
 
@@ -540,7 +549,9 @@ def pending_approval_reminder_task():
 
 
 # Configurar el scheduler
-scheduler = BackgroundScheduler()
+# Hora de Bogotá explícita (auditoría 18-nov A11): el contenedor corre en UTC
+# y sin esto los jobs "de las 7:00" corrían a las 2:00 de Bogotá.
+scheduler = BackgroundScheduler(timezone="America/Bogota")
 
 # ── M10 (cutover Acompañante) ────────────────────────────────────────────
 # Los DOS recordatorios proactivos programados (formularios recurrentes no
@@ -589,14 +600,14 @@ logger.info("[v3] Recordatorio de pendientes de aprobación: Diario a las 8:00 A
 
 # Reporte a la consola de Safemetrics cada 6 h (y uno al minuto de arrancar).
 # Sin CONSOLA_URL / CONSOLA_CLAVE_INSTALACION no se programa: solo mide.
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from app.services import consola_reporte
 if consola_reporte.configurado():
     scheduler.add_job(
         consola_reporte.tarea_programada,
         "interval",
         hours=6,
-        next_run_time=datetime.now() + timedelta(minutes=1),
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),  # con zona: el scheduler va en hora de Bogotá
         id="reporte_consola",
     )
     logger.info("[consola] Reporte a %s cada 6 h", consola_reporte.CONSOLA_URL)

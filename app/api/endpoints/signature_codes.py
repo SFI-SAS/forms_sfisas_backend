@@ -165,12 +165,26 @@ def _registrar_evento(
         )
 
 
-def _salida(persona: SignatureCodePerson, *, es_admin: bool) -> PersonaOut:
+def _enmascarar_documento(doc: str) -> str:
+    """******4321 — los últimos 4 bastan para distinguir a dos homónimos."""
+    doc = (doc or "").strip()
+    if len(doc) <= 4:
+        return "*" * len(doc)
+    return "*" * (len(doc) - 4) + doc[-4:]
+
+
+def _salida(persona: SignatureCodePerson, *, es_admin: bool,
+            ocultar_documento: bool = False) -> PersonaOut:
+    """`ocultar_documento` solo aplica al listado: en el alta se devuelve el
+    documento que acaba de escribir quien registra (la web lo guarda en el campo)."""
     ahora = datetime.now(timezone.utc)
     return PersonaOut(
         person_id=persona.person_id,
         full_name=persona.full_name,
-        document=persona.document,
+        document=(
+            _enmascarar_documento(persona.document)
+            if (ocultar_documento and not es_admin) else persona.document
+        ),
         email=persona.email if es_admin else _enmascarar(persona.email),
         is_active=persona.is_active,
         code_generated_at=(
@@ -270,7 +284,9 @@ def registrar_persona(
     # preferible no registrarlo: quien está en campo repite el alta y listo.
     if not send_signature_code_email(email=correo, name=nombre, code=codigo):
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            # 409 y no 502: el manejador global cambia todo 5xx por "Error interno"
+            # y el usuario no se enteraría de que NO quedó registrado (auditoría 20-nov #11).
+            status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "No se pudo enviar el codigo al correo, asi que la persona NO "
                 "quedo registrada. Revise que el correo este bien escrito e "
@@ -311,8 +327,8 @@ def listar_personas(
     """Quiénes firman con código.
 
     Mismo criterio de acceso que el directorio facial (cualquiera que diligencia
-    necesita poder elegirlas), pero el correo completo solo lo ve un
-    administrador.
+    necesita poder elegirlas), pero el correo y el número de documento completos
+    solo los ve un administrador (auditoría 20-nov #10).
     """
     es_admin = current_user.user_type in (UserType.admin, UserType.creator)
     personas = (
@@ -320,7 +336,7 @@ def listar_personas(
         .order_by(SignatureCodePerson.full_name)
         .all()
     )
-    return [_salida(p, es_admin=es_admin) for p in personas]
+    return [_salida(p, es_admin=es_admin, ocultar_documento=True) for p in personas]
 
 
 @router.post("/persons/{person_id}/regenerate", response_model=PersonaOut)
@@ -352,7 +368,9 @@ def regenerar_codigo(
         email=persona.email, name=persona.full_name, code=codigo, es_nuevo=True
     ):
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            # 409 y no 502: el manejador global cambia todo 5xx por "Error interno"
+            # y el usuario no se enteraría de que NO quedó registrado (auditoría 20-nov #11).
+            status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "No se pudo enviar el correo, asi que no se cambio nada: la "
                 "persona conserva su codigo anterior. Intentelo de nuevo."

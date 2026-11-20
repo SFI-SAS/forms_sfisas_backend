@@ -664,6 +664,10 @@ class ResponseApproval(Base):
     # no tiene una suya) y no volver a crearlo si el paso se guarda dos veces.
     # NULL = participante fijo, venido de la plantilla del formato.
     dynamic_source_element_id = Column(String(100), nullable=True)
+    # Quién firmó realmente este paso. Igual a user_id cuando firma el propio
+    # aprobador; distinto cuando un admin/creator actúa por él. NULL en filas
+    # firmadas antes de existir la columna (auditoría 20-nov #1).
+    acted_by_user_id = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     response = relationship("Response", back_populates="approvals")
     user = relationship("User", foreign_keys=[user_id])
     firm_answer = relationship("Answer", foreign_keys=[firm_answer_id])

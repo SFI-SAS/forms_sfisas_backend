@@ -332,10 +332,6 @@ class UpdateAnswerText(BaseModel):
     answer_text: str
     
 
-class UpdateAnswertHistory(BaseModel):
-    id_answer: int
-    answer_text: str
-
 
 class FormAnswerCreate(BaseModel):
     form_id: int
@@ -365,7 +361,6 @@ class QuestionSchema(BaseModel):
     root: bool
 
 
-
 class AnswerSchema(BaseModel):
     id: int
     question_id: int
@@ -374,19 +369,16 @@ class AnswerSchema(BaseModel):
     question: QuestionSchema  # ← Aquí se incluye la pregunta
 
 
-
 class UserSchema(BaseModel):
     id: int
     name: str
     email: str
 
 
-
 class ResponseSchema(BaseModel):
     id: int
     user: UserSchema
     answers: list[AnswerSchema]
-
 
 
 class FormApprovalSchema(BaseModel):
@@ -398,7 +390,6 @@ class FormApprovalSchema(BaseModel):
     status: str
     reviewed_at: Optional[datetime]
     message: Optional[str]
-
 
 
 class FormWithResponsesSchema(BaseModel):
@@ -486,18 +477,6 @@ class FormApprovalResponseSchema(BaseModel):
     class Config:
         from_attributes = True
         
-class ResponseApprovalCreate(BaseModel):
-    response_id: int
-    user_id: int
-    sequence_number: int
-    is_mandatory: bool = True
-    status: Optional[ApprovalStatus] = ApprovalStatus.pendiente
-    message: Optional[str] = None
-
-    class Config:
-        from_attributes = True
-        
-    
 class NotificationCreate(BaseModel):
     form_id: int
     user_id: int
@@ -645,8 +624,6 @@ class QuestionFilterConditionCreate(BaseModel):
     )
 
 
-class FilteredAnswersResponse(BaseModel):
-    answer: str
     
 class ResponseItem(BaseModel):
     question_id: Union[int, UUID, str] 
@@ -769,7 +746,6 @@ class FormCloseConfigUpdate(BaseModel):
     report_recipient: Optional[EmailStr] = None
 
 
-
 class QuestionLocationRelationCreate(BaseModel):
     form_id: int
     origin_question_id: int
@@ -884,30 +860,22 @@ class UpdateFormCategory(BaseModel):
 
 # Esquema de respuesta para categoría
 class FormCategoryResponse(BaseModel):
+    # Una sola definición: había una segunda más abajo, sin contadores ni
+    # icono/color, que la tapaba y dejaba "undefined formatos" en el explorador.
+    # Los campos van opcionales porque las filas viejas pueden traer NULL.
     id: int
     name: str
-    description: Optional[str]
-    parent_id: Optional[int]
-    icon: Optional[str]
-    color: Optional[str]
-    order: int
-    created_at: datetime
-    updated_at: Optional[datetime]
+    description: Optional[str] = None
+    parent_id: Optional[int] = None
+    icon: Optional[str] = None
+    color: Optional[str] = None
+    order: Optional[int] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
     
     # Contadores útiles
     forms_count: int = 0
     children_count: int = 0
-    
-    class Config:
-        from_attributes = True
-
-class FormCategoryResponse(BaseModel):
-    # Asumo que estos campos están presentes o son similares en tu modelo base:
-    id: int
-    name: str
-    parent_id: Optional[int] = None
-    
-    order: Optional[int] = None # Acepta int O None, lo que resuelve el error 500.
     
     class Config:
         from_attributes = True
@@ -1011,7 +979,6 @@ class ApprovalRequirementCreateSchema(BaseModel):
 
 class ApprovalRequirementsCreateSchema(BaseModel):
     requirements: List[ApprovalRequirementCreateSchema]
-
 
 
 class ResponseRequirementCreate(BaseModel):
@@ -1258,18 +1225,6 @@ class DetectSelectRelationsRequest(BaseModel):
     form_id: int
     question_ids: List[int]
 
-class AnswerByQuestionResponse(BaseModel):
-    answer_id: int
-    question_id: int
-    response_id: int
-    form_id: int
-    user_id: int
-    answer_text: Optional[str]
-    file_path: Optional[str]
-    submitted_at: datetime
-
-    class Config:
-        from_attributes = True
         
 class AliasBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, example="nombre_completo")

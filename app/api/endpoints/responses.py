@@ -9,10 +9,53 @@ from sqlalchemy import inspect
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional, Union
 from app.api.controllers.mail import send_reconsideration_email
-from app.crud import _extract_style_config, _serialize_answers, crear_palabras_clave_service, create_answer_in_db, create_bitacora_log_simple, eliminar_evento_completo, encrypt_object, finalizar_conversacion_completa, generate_unique_serial, get_all_bitacora_eventos, get_all_bitacora_formatos, get_bitacora_eventos_by_user, get_palabras_clave_by_form, obtener_conversacion_completa, post_create_response, process_responses_with_history, reabrir_evento_service, response_bitacora_log_simple, send_form_action_emails, send_mails_to_next_supporters
+from app.crud import (
+    _extract_style_config,
+    _serialize_answers,
+    crear_palabras_clave_service,
+    create_answer_in_db,
+    create_bitacora_log_simple,
+    eliminar_evento_completo,
+    encrypt_object,
+    finalizar_conversacion_completa,
+    generate_unique_serial,
+    get_all_bitacora_eventos,
+    get_all_bitacora_formatos,
+    get_bitacora_eventos_by_user,
+    get_palabras_clave_by_form,
+    obtener_conversacion_completa,
+    post_create_response,
+    reabrir_evento_service,
+    response_bitacora_log_simple,
+    send_form_action_emails,
+    send_mails_to_next_supporters,
+)
 from app.api.controllers.pdf_form_exporter import generate_form_pdf
 from app.database import get_db
-from app.schemas import UpdateMathOperationRequest, AnswerHistoryChangeSchema, AnswerHistoryCreate, BitacoraLogsSimpleAnswer, BitacoraLogsSimpleCreate, BitacoraResponse, FileSerialCreate, FilteredAnswersResponse, GetQuestionTextsRequest, GetQuestionTextsResponse, PalabrasClaveCreate, PalabrasClaveOut, PalabrasClaveUpdate, PostCreate, QuestionAnswerDetailSchema, QuestionFilterConditionCreate, QuestionTextValue, RegisfacialAnswerResponse, RelationOperationMathCreate, RelationOperationMathOut, ResponseItem, ResponseWithAnswersAndHistorySchema, UpdateAnswerText, UpdateAnswertHistory
+from app.schemas import (
+    UpdateMathOperationRequest,
+    AnswerHistoryChangeSchema,
+    AnswerHistoryCreate,
+    BitacoraLogsSimpleAnswer,
+    BitacoraLogsSimpleCreate,
+    BitacoraResponse,
+    FileSerialCreate,
+    GetQuestionTextsRequest,
+    GetQuestionTextsResponse,
+    PalabrasClaveCreate,
+    PalabrasClaveOut,
+    PalabrasClaveUpdate,
+    PostCreate,
+    QuestionAnswerDetailSchema,
+    QuestionFilterConditionCreate,
+    QuestionTextValue,
+    RegisfacialAnswerResponse,
+    RelationOperationMathCreate,
+    RelationOperationMathOut,
+    ResponseItem,
+    ResponseWithAnswersAndHistorySchema,
+    UpdateAnswerText,
+)
 from app.models import Answer, AnswerFileSerial, AnswerHistory, ApprovalStatus, BitacoraLogsSimple, ClasificacionBitacoraRelacion, Form, FormAnswerEditor, FormApproval, FormCategory, FormQuestion, FormatType, PalabrasClave, Question, QuestionFilterCondition, QuestionType, RelationBitacora, RelationOperationMath, Response, ResponseApproval, ResponseApprovalRequirement, ResponseStatus, UploadedFile, User, UserType
 from app.core.security import get_current_user, require_roles
 from app.core import field_access, response_scope
@@ -487,60 +530,12 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 ALLOWED_UPLOAD_DIR = os.path.realpath(UPLOAD_FOLDER)
 
 # ── Configuración de uploads (endurecimiento H-BM-002) ────────────────────────
-MAX_UPLOAD_SIZE = 25 * 1024 * 1024   # 25 MB
-UPLOAD_CHUNK    = 64 * 1024          # 64 KB
-UPLOAD_HEAD     = 1024               # bytes para magic/text sniffing
-
-# Whitelist por magic bytes binarios → (mime, extensión forzada)
-ALLOWED_MAGIC = [
-    (b"\x89PNG\r\n\x1a\n", "image/png",  ".png"),
-    (b"\xff\xd8\xff",      "image/jpeg", ".jpg"),
-    (b"GIF87a",            "image/gif",  ".gif"),
-    (b"GIF89a",            "image/gif",  ".gif"),
-    (b"%PDF-",             "application/pdf", ".pdf"),
-    (b"PK\x03\x04",        "application/zip", ".zip"),  # Office (DOCX/XLSX/PPTX)
-]
-ALLOWED_OFFICE_EXTS = {".docx", ".xlsx", ".pptx"}
-ALLOWED_TEXT_EXTS   = {".txt", ".csv"}
-
-
-def _detect_upload_type(head: bytes, original_name: str) -> Optional[tuple]:
-    """
-    Devuelve (mime, extensión) si el archivo es de un tipo permitido, o None.
-    - Binarios: matcheo de magic bytes.
-    - PK\\x03\\x04 (ZIP): solo se acepta si la extensión original es Office.
-    - WebP: RIFF....WEBP (offset 8).
-    - Texto (.txt/.csv): el contenido inicial debe ser UTF-8 imprimible.
-    """
-    # WebP: RIFF<4 bytes>WEBP
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "image/webp", ".webp"
-
-    for magic, mime, ext in ALLOWED_MAGIC:
-        if head.startswith(magic):
-            if magic == b"PK\x03\x04":
-                orig_ext = os.path.splitext(original_name or "")[1].lower()
-                if orig_ext in ALLOWED_OFFICE_EXTS:
-                    return mime, orig_ext
-                return None
-            return mime, ext
-
-    # Texto: ext .txt/.csv + decodificable UTF-8 sin bytes de control raros
-    orig_ext = os.path.splitext(original_name or "")[1].lower()
-    if orig_ext in ALLOWED_TEXT_EXTS:
-        sample = head.lstrip(b"\xef\xbb\xbf")  # quitar BOM UTF-8 si existe
-        try:
-            decoded = sample.decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            return None
-        # bytes de control prohibidos (excepto TAB, LF, CR)
-        if any(ord(c) < 0x09 or ord(c) in (0x0B, 0x0C) or (0x0E <= ord(c) < 0x20)
-               for c in decoded):
-            return None
-        mime = "text/csv" if orig_ext == ".csv" else "text/plain"
-        return mime, orig_ext
-
-    return None
+# La whitelist por magic bytes y los topes viven en app/core/uploads.py, que
+# comparten el RUT y los instructivos.
+from app.core.uploads import (  # noqa: E402
+    MAX_UPLOAD_SIZE, UPLOAD_CHUNK, UPLOAD_HEAD,
+    detect_upload_type as _detect_upload_type,
+)
 
 
 @router.post("/upload-file/")
@@ -1059,62 +1054,6 @@ def create_question_filter_condition(
     }
 
 
-@router.get("/filtered_answers/{filtered_question_id}", response_model=List[FilteredAnswersResponse], summary="Obtener respuestas filtradas por condición")
-def get_filtered_answers_endpoint(
-    filtered_question_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Retorna una lista de respuestas válidas filtradas según la condición asociada a la pregunta.
-    
-    - **filtered_question_id**: ID de la pregunta con condición de filtro.
-    - **Returns**: Lista de objetos con respuestas únicas válidas (sin nulos).
-    - **Raises**: HTTP 404 si no existe la condición.
-    """
-    condition = db.query(QuestionFilterCondition).filter_by(filtered_question_id=filtered_question_id).first()
-    
-    if not condition:
-        raise HTTPException(status_code=404, detail="Condición de filtro no encontrada.")
-
-    # Obtener todas las respuestas del formulario relacionado
-    responses = db.query(Response).filter_by(form_id=condition.form_id).all()
-
-    valid_answers = []
-
-    for response in responses:
-        answers_dict = {a.question_id: a.answer_text for a in response.answers}
-        source_val = answers_dict.get(condition.source_question_id)
-        condition_val = answers_dict.get(condition.condition_question_id)
-
-        if condition.operator == '==':
-            if condition_val == condition.expected_value:
-                valid_answers.append(source_val)
-
-        elif condition.operator == '!=':
-            if condition_val != condition.expected_value:
-                valid_answers.append(source_val)
-
-        elif condition.operator == '>':
-            if condition_val > condition.expected_value:
-                valid_answers.append(source_val)
-
-        elif condition.operator == '<':
-            if condition_val < condition.expected_value:
-                valid_answers.append(source_val)
-
-        elif condition.operator == '>=':
-            if condition_val >= condition.expected_value:
-                valid_answers.append(source_val)
-
-        elif condition.operator == '<=':
-            if condition_val <= condition.expected_value:
-                valid_answers.append(source_val)
-
-    # Retorna respuestas únicas, eliminando nulos
-    filtered = list(filter(None, set(valid_answers)))
-    return [{"answer": val} for val in filtered]
-
 @router.get("/forms/by_question/{question_id}")
 def get_forms_questions_answers_by_question(question_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
@@ -1478,48 +1417,6 @@ async def create_answers(
         )
         
         
-@router.put("/update_answer_text/")
-def update_answer_text(data: UpdateAnswertHistory, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """
-    Actualiza el contenido de texto (`answer_text`) de una respuesta existente.
-
-    Parámetros:
-    - data: Objeto con el ID de la respuesta y el nuevo texto (modelo `UpdateAnswertHistory`).
-    - db: Sesión de base de datos inyectada automáticamente.
-    - current_user: Usuario autenticado que realiza la operación.
-
-    Retorna:
-    - Un diccionario con un mensaje de éxito, el ID de la respuesta y el texto actualizado.
-
-    Errores:
-    - 403: Si el usuario no está autenticado.
-    - 404: Si no se encuentra la respuesta con el ID especificado.
-    """
-    answer = db.query(Answer).filter(Answer.id == data.id_answer).first()
-
-    if not answer:
-        raise HTTPException(status_code=404, detail="Respuesta no encontrada")
-
-    # Control de acceso: solo el dueño o admin/creator (evita IDOR).
-    response = db.query(Response).filter(Response.id == answer.response_id).first()
-    if response is not None and not (
-        response.user_id == current_user.id
-        or current_user.user_type.name in ("admin", "creator")
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No tienes permiso para modificar esta respuesta",
-        )
-
-    answer.answer_text = data.answer_text
-    db.commit()
-    db.refresh(answer)
-
-    return {
-        "message": "Respuesta actualizada correctamente",
-        "id_answer": answer.id,
-        "answer_text": answer.answer_text
-    }
 
 
 @router.delete("/answers/{answer_id}", status_code=status.HTTP_200_OK)
@@ -1802,139 +1699,6 @@ def download_response_pdf(
     )
 
 
-@router.get("/get_responses/all")
-def get_all_user_responses(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Obtiene TODAS las respuestas completadas por el usuario autenticado en TODOS sus formularios,
-    incluyendo respuestas, aprobaciones, estado de revisión y historial de cambios.
-     
-    Args:
-        db (Session): Sesión activa de la base de datos.
-        current_user (User): Usuario autenticado.
-     
-    Returns:
-        dict: Diccionario con:
-            - total_forms (int): Número total de formularios con respuestas
-            - total_responses (int): Número total de respuestas
-            - forms (List[dict]): Lista de formularios con sus respuestas, cada uno contiene:
-                - form_id (int): ID del formulario
-                - form_title (str): Título del formulario
-                - form_description (str): Descripción del formulario
-                - response_count (int): Cantidad de respuestas en este formulario
-                - responses (List[dict]): Lista de respuestas con historial
-     
-    Raises:
-        HTTPException: 403 si no hay un usuario autenticado.
-        HTTPException: 404 si no se encuentran respuestas.
-    """
-
-    # Obtener todas las respuestas del usuario con sus formularios
-    stmt = (
-        select(Response)
-        .where(Response.user_id == current_user.id)
-        .options(
-            joinedload(Response.form),
-            joinedload(Response.answers).joinedload(Answer.question),
-            joinedload(Response.approvals).joinedload(ResponseApproval.user)
-        )
-    )
-    
-    all_responses = db.execute(stmt).unique().scalars().all()
-
-    if not all_responses:
-        raise HTTPException(status_code=404, detail="No se encontraron respuestas")
-
-    # Agrupar respuestas por formulario
-    forms_dict = {}
-    
-    for response in all_responses:
-        form_id = response.form_id
-        
-        if form_id not in forms_dict:
-            forms_dict[form_id] = {
-                "form_id": form_id,
-                "form_title": response.form.title if response.form else "Sin título",
-                "form_description": response.form.description if response.form else "",
-                "format_type": response.form.format_type.name if response.form and response.form.format_type else None,
-                "responses": []
-            }
-        
-        forms_dict[form_id]["responses"].append(response)
-    
-    # Procesar cada formulario con sus respuestas
-    result_forms = []
-    total_responses = 0
-    
-    for form_id, form_data in forms_dict.items():
-        # Procesar respuestas con historial
-        processed_responses = process_responses_with_history(form_data["responses"], db)
-        
-        result_forms.append({
-            "form_id": form_data["form_id"],
-            "form_title": form_data["form_title"],
-            "form_description": form_data["form_description"],
-            "format_type": form_data["format_type"],
-            "response_count": len(processed_responses),
-            "responses": processed_responses
-        })
-        
-        total_responses += len(processed_responses)
-    
-    # Ordenar formularios por ID (o por título si lo prefieres)
-    result_forms.sort(key=lambda x: x["form_id"])
-    
-    return {
-        "total_forms": len(result_forms),
-        "total_responses": total_responses,
-        "forms": result_forms
-    }
-
-@router.get("/get_responses/")
-def get_responses_with_answers(
-    form_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """
-    Obtiene todas las respuestas completadas por el usuario autenticado para un formulario específico,
-    incluyendo sus respuestas, aprobaciones, estado de revisión y historial de cambios.
-     
-    Args:
-        form_id (int): ID del formulario del cual se desean obtener las respuestas.
-        db (Session): Sesión activa de la base de datos.
-        current_user (User): Usuario autenticado.
-     
-    Returns:
-        List[dict]: Lista de respuestas con sus respectivos detalles de aprobación y respuestas a preguntas,
-                   incluyendo historial de cambios cuando aplique.
-     
-    Raises:
-        HTTPException: 403 si no hay un usuario autenticado.
-        HTTPException: 404 si no se encuentran respuestas.
-    """
-
-    # Obtener respuestas principales
-    stmt = (
-        select(Response)
-        .where(Response.form_id == form_id, Response.user_id == current_user.id)
-        .options(
-            joinedload(Response.answers).joinedload(Answer.question),
-            joinedload(Response.approvals).joinedload(ResponseApproval.user)
-        )
-    )
-    
-    responses = db.execute(stmt).unique().scalars().all()
-
-    if not responses:
-        raise HTTPException(status_code=404, detail="No se encontraron respuestas")
-
-    # Procesar respuestas con historial
-    result = process_responses_with_history(responses, db)
-
-    return result
 @router.delete("/responses_delete/{response_id}")
 async def delete_response(
     response_id: int,
@@ -2539,68 +2303,6 @@ def get_answers_by_form_and_question(
 
 
 # 🧠 Endpoint protegido para crear relaciones
-@router.post("/crear-clasification-relation", summary="Crear relación entre formulario y pregunta")
-def crear_clasificacion_relacion(
-    data: dict,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    # 🔐 Verificar permisos
-    if str(current_user.user_type.value) not in ["admin", "creator"]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No tienes permisos para crear relaciones."
-        )
-
-    form_id = data.get("form_id")
-    question_id = data.get("question_id")
-
-    if not form_id or not question_id:
-        raise HTTPException(status_code=400, detail="Faltan form_id o question_id.")
-
-    # 🧭 Obtener el último registro global (el más reciente en la tabla)
-    ultima_relacion = (
-        db.query(ClasificacionBitacoraRelacion)
-        .order_by(ClasificacionBitacoraRelacion.created_at.desc())
-        .first()
-    )
-
-    # 🔍 Si existe y ambos IDs coinciden => es la relación activa
-    if (
-        ultima_relacion
-        and ultima_relacion.form_id == form_id
-        and ultima_relacion.question_id == question_id
-    ):
-        return {
-            "message": "Esta es la relación actualmente activa.",
-            "exists": True,
-            "data": {
-                "id": ultima_relacion.id,
-                "form_id": ultima_relacion.form_id,
-                "question_id": ultima_relacion.question_id,
-                "created_at": ultima_relacion.created_at,
-            },
-        }
-
-    # 🚀 Si no coincide, crear una nueva relación
-    nueva = ClasificacionBitacoraRelacion(
-        form_id=form_id,
-        question_id=question_id
-    )
-    db.add(nueva)
-    db.commit()
-    db.refresh(nueva)
-
-    return {
-        "message": "✅ Relación creada correctamente",
-        "exists": False,
-        "data": {
-            "id": nueva.id,
-            "form_id": nueva.form_id,
-            "question_id": nueva.question_id,
-            "created_at": nueva.created_at,
-        },
-    }
 
 @router.get("/obtener-ultima-relacion", summary="Obtener la última pregunta relacionada en Clasificación Bitácora")
 def obtener_ultima_relacion(
@@ -3010,7 +2712,6 @@ def obtener_textos_preguntas(
     ]
     
     return GetQuestionTextsResponse(questions=question_values)
-
 
 
 @router.get(

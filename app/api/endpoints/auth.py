@@ -18,6 +18,7 @@ from app.core.security import (
 from app.crud import get_user_by_email
 from fastapi.security import OAuth2PasswordRequestForm
 from app.models import User, AuthEvent
+from app.core import login_limiter
 
 
 def _client_ip(request: Request) -> str:
@@ -115,8 +116,26 @@ def login_for_access_token(
     }
     ```
     """
+    # Auditoría 20-nov #5: freno de intentos por correo y por IP, ANTES de
+    # tocar la BD o bcrypt, para que el barrido tampoco cueste CPU.
+    ip_limite = login_limiter.ip_para_limite(request)
+    espera = login_limiter.segundos_bloqueado(form_data.username, ip_limite)
+    if espera:
+        _log_auth_event(
+            db, "login_blocked",
+            email=form_data.username, ip=_client_ip(request),
+            detail=f"demasiados intentos; espera {espera}s",
+        )
+        minutos = max(1, (espera + 59) // 60)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Demasiados intentos fallidos. Intenta de nuevo en {minutos} minuto{'s' if minutos != 1 else ''}.",
+            headers={"Retry-After": str(espera)},
+        )
+
     user = get_user_by_email(db, form_data.username)
     if user is None or not verify_password(form_data.password, user.password):
+        login_limiter.registrar_fallo(form_data.username, ip_limite)
         # SM-CARGO-01: login fallido → evento de seguridad (Cargo 7).
         _log_auth_event(
             db, "login_failed",
@@ -129,6 +148,8 @@ def login_for_access_token(
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    login_limiter.limpiar_correo(form_data.username)
 
     # SM-CARGO-01: login exitoso.
     _log_auth_event(db, "login_success", user_id=user.id, email=user.email, ip=_client_ip(request))

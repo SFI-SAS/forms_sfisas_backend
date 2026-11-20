@@ -8,7 +8,7 @@ import os
 import threading
 import pytz
 from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.orm import Session, joinedload, defer
+from sqlalchemy.orm import Session, joinedload, defer, selectinload, load_only
 from sqlalchemy.exc import IntegrityError
 from app import models
 from app.api.controllers.mail import send_action_notification_email, send_email_daily_forms, send_email_plain_approval_status, send_email_plain_approval_status_vencidos, send_email_with_attachment, send_rejection_email, send_welcome_email
@@ -17,7 +17,7 @@ from app.core.aviso_pendiente import avisar_pendiente
 from app.core.security import hash_password
 from app.core import field_access, response_scope
 from app.models import  AnswerFileSerial, AnswerHistory, ApprovalRequirement, ApprovalStatus, BitacoraLogsSimple, CategoryApproval, EmailConfig, EstadoEvento, FormAnswer, FormApproval, FormApprovalNotification, FormCategory, FormCloseConfig, FormModerators, FormMovimientos, FormSchedule, FormTemplate, GenericActivity, GenericActivityForm, PalabrasClave, Profile, ProfileCategory, ProfileForm, ProfileUser, Project, QuestionAndAnswerBitacora, QuestionFilterCondition, QuestionLocationRelation, QuestionTableRelation, RelationBitacora, RelationOperationMath, RelationQuestionRule, ResponseApproval, ResponseApprovalRequirement, TemplateScope, User, UserType, Form, Question, Option, Response, Answer, FormQuestion, UserCategory
-from app.schemas import BitacoraLogsSimpleCreate, EmailConfigCreate, FormApprovalCreateSchema, FormBaseUser, FormCategoryCreate, FormCategoryMove, FormCategoryResponse, FormCategoryTreeResponse, FormCategoryUpdate, FormMovimientoBase, NotificationResponse, PalabrasClaveCreate, ProjectCreate, ResponseApprovalCreate, UpdateResponseApprovalRequest, UserBase, UserBaseCreate, UserCategoryCreate, UserCreate, OptionCreate, ResponseCreate, AnswerCreate, UserUpdate, QuestionUpdate, UserUpdateInfo
+from app.schemas import BitacoraLogsSimpleCreate, EmailConfigCreate, FormApprovalCreateSchema, FormBaseUser, FormCategoryCreate, FormCategoryMove, FormCategoryResponse, FormCategoryTreeResponse, FormCategoryUpdate, FormMovimientoBase, NotificationResponse, PalabrasClaveCreate, ProjectCreate, UpdateResponseApprovalRequest, UserBase, UserBaseCreate, UserCategoryCreate, UserCreate, OptionCreate, ResponseCreate, AnswerCreate, UserUpdate, QuestionUpdate, UserUpdateInfo
 from fastapi import HTTPException, UploadFile, status
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
@@ -658,8 +658,6 @@ def get_forms(db: Session, skip: int = 0, limit: int = 10):
     return db.query(Form).offset(skip).limit(limit).all()
 
 
-
-
 def get_question_by_id(db: Session, question_id: int) -> Question:
     return db.query(Question).filter(Question.id == question_id).first()
 
@@ -668,6 +666,13 @@ def get_question_by_id_with_category(db: Session, question_id: int):
     Obtiene una pregunta específica por su ID con su categoría relacionada.
     """
     return db.query(Question).options(joinedload(Question.category)).filter(Question.id == question_id).first()
+
+# Formatos vinculados a cada pregunta: en consulta aparte y solo id + título
+# (lo único que pide FormBasicInfo). Con joinedload viajaba la fila completa
+# del formato —form_design incluido— repetida por cada pregunta suya
+# (auditoría 20-nov #13).
+_FORMS_LIVIANOS = selectinload(Question.forms).load_only(Form.id, Form.title)
+
 
 def get_questions(db: Session):
     """Todas las preguntas del sistema, con su categoría, sus formatos y —si la
@@ -684,7 +689,7 @@ def get_questions(db: Session):
     """
     questions = db.query(Question).options(
         joinedload(Question.category),
-        joinedload(Question.forms)       # ← carga los formatos vinculados
+        _FORMS_LIVIANOS  # ← formatos vinculados: solo id y título
     ).all()
 
     return _con_pregunta_relacionada(db, questions)
@@ -760,7 +765,7 @@ def get_questions_by_category_id(db: Session, category_id: Optional[int]):
     # carpeta a la vez sin perder nada de lo que muestra.
     query = db.query(Question).options(
         joinedload(Question.category),
-        joinedload(Question.forms),
+        _FORMS_LIVIANOS,
     )
 
     if category_id is None:
@@ -1401,7 +1406,12 @@ def check_form_data(db: Session, form_id: int):
             "name": form.user.name,
             "nickname": form.user.nickname  # Nuevo campo agregado
         } if form.user else None,
-        "project": {"id": form.project.id, "name": form.project.name} if form.project else None,
+        # Form no declara la relación `project` (solo project_id): leerlo por id.
+        "project": (
+            {"id": _proj.id, "name": _proj.name}
+            if (_proj := (db.get(Project, form.project_id) if form.project_id else None))
+            else None
+        ),
         "has_responses": bool(responses),
         "responses": [
             {
@@ -2093,7 +2103,7 @@ def get_forms_by_user_summary(db: Session, user_id: int):
     ]
 
 
-def get_forms_by_approver(db: Session, user_id: int):
+def get_forms_by_approver(db: Session, user_id: int, ver_todo: bool = True):
     """
     Obtiene TODOS los formularios, incluyendo TODOS los aprobadores activos de cada formulario
     e indicando si el usuario autenticado es uno de ellos.
@@ -2103,13 +2113,18 @@ def get_forms_by_approver(db: Session, user_id: int):
     :return: Lista de todos los formularios con lista completa de aprobadores.
     """
     
-    # Primero obtenemos todos los formularios
-    forms = (
-        db.query(Form)
-        .options(joinedload(Form.category))
-        .order_by(Form.title)
-        .all()
-    )
+    # Admin/creator: todos los formatos (el diseñador los necesita para elegir
+    # el formato requerido y sumar los días de su cadena). Usuario simple: solo
+    # los formatos donde él es aprobador activo (auditoría 20-nov #10).
+    forms_q = db.query(Form).options(joinedload(Form.category))
+    if not ver_todo:
+        forms_q = forms_q.filter(Form.id.in_(
+            db.query(FormApproval.form_id).filter(
+                FormApproval.user_id == user_id, FormApproval.is_active == True
+            )
+        ))
+    forms = forms_q.order_by(Form.title).all()
+    form_ids = [f.id for f in forms]
     
     # Luego obtenemos todos los aprobadores activos por formulario
     approvals_query = (
@@ -2124,7 +2139,7 @@ def get_forms_by_approver(db: Session, user_id: int):
             User.email.label('approver_email')
         )
         .join(User, FormApproval.user_id == User.id)
-        .filter(FormApproval.is_active == True)
+        .filter(FormApproval.is_active == True, FormApproval.form_id.in_(form_ids))
         .order_by(FormApproval.form_id, FormApproval.sequence_number)
         .all()
     )
@@ -2143,7 +2158,11 @@ def get_forms_by_approver(db: Session, user_id: int):
             "is_active": approval.is_active,
             "user_id": approval.user_id,
             "approver_name": approval.approver_name,
-            "approver_email": approval.approver_email,
+            # El usuario simple ve con quién comparte la cadena, no sus correos.
+            "approver_email": (
+                approval.approver_email
+                if ver_todo or approval.user_id == user_id else None
+            ),
             "is_current_user": approval.user_id == user_id
         })
     
@@ -2177,11 +2196,6 @@ def get_forms_by_approver(db: Session, user_id: int):
         result.append(form_dict)
     
     return result
-def get_answers_by_question(db: Session, question_id: int):
-    # Consulta todas las respuestas asociadas al question_id
-    answers = db.query(Answer).filter(Answer.question_id == question_id).all()
-    return answers
-
 
 
 def get_unrelated_questions(db: Session, form_id: int):
@@ -2614,34 +2628,6 @@ def save_form_answers(db: Session, form_id: int, answer_ids: List[int]):
     return saved
 
 
-
-def get_moderated_forms_by_answers(answer_ids: List[int], user_id: int, db: Session):
-    """
-    Busca los formularios asociados a las respuestas y verifica si el usuario es moderador de ellos.
-    """
-    # Obtener los formularios relacionados con las respuestas
-    form_ids = (
-        db.query(FormAnswer.form_id)
-        .filter(FormAnswer.answer_id.in_(answer_ids))
-        .distinct()
-        .all()
-    )
-    
-    form_ids = [f[0] for f in form_ids]  # Extraer solo los IDs
-
-    if not form_ids:
-        return []
-
-    # Verificar si el usuario es moderador de esos formularios
-    user_moderated_forms = (
-        db.query(Form)
-        .join(FormModerators, Form.id == FormModerators.form_id)
-        .filter(FormModerators.user_id == user_id, Form.id.in_(form_ids))
-        .all()
-    )
-
-    return user_moderated_forms
-
 DIAS_SEMANA = {
     "monday": "lunes",
     "tuesday": "martes",
@@ -2838,7 +2824,6 @@ def update_user_info_in_db(db: Session, user: User, update_data: UserUpdateInfo)
             "user_type": user.user_type
         }
     }
-
 
 
 def create_question_table_relation_logic(
@@ -3043,266 +3028,6 @@ def delete_question_table_relation_logic(db: Session, question_id: int) -> bool:
     db.delete(relation)
     db.commit()
     return True
-
-
-def get_related_or_filtered_answers_with_forms(db: Session, question_id: int):
-    """
-    Obtiene respuestas dinámicas relacionadas o filtradas para una pregunta,
-    incluyendo información completa de los formularios donde aparecen.
-    
-    CORRECCIÓN:
-    -----------
-    - Ahora recolecta TODAS las respuestas únicas de la pregunta relacionada,
-      incluso cuando hay múltiples answers con el mismo response_id.
-    """
-    # Verificar si existe una condición de filtro
-    condition = db.query(QuestionFilterCondition).filter_by(filtered_question_id=question_id).first()
-
-    if condition:
-        # [... código de condición sin cambios ...]
-        responses = db.query(Response).filter_by(form_id=condition.form_id).all()
-        valid_answers = []
-
-        for response in responses:
-            answers_dict = {a.question_id: a.answer_text for a in response.answers}
-            source_val = answers_dict.get(condition.source_question_id)
-            condition_val = answers_dict.get(condition.condition_question_id)
-
-            if source_val is None or condition_val is None:
-                continue
-
-            try:
-                condition_val = float(condition_val)
-                expected_val = float(condition.expected_value)
-            except ValueError:
-                condition_val = str(condition_val)
-                expected_val = str(condition.expected_value)
-
-            condition_met = False
-            if condition.operator == '==':
-                condition_met = condition_val == expected_val
-            elif condition.operator == '!=':
-                condition_met = condition_val != expected_val
-            elif condition.operator == '>':
-                condition_met = condition_val > expected_val
-            elif condition.operator == '<':
-                condition_met = condition_val < expected_val
-            elif condition.operator == '>=':
-                condition_met = condition_val >= expected_val
-            elif condition.operator == '<=':
-                condition_met = condition_val <= expected_val
-
-            if condition_met:
-                valid_answers.append(source_val)
-
-        filtered = list(filter(None, set(valid_answers)))
-        return {
-            "source": "condicion_filtrada",
-            "data": [{"name": val} for val in filtered],
-            "correlations": {}
-        }
-
-    # Si no hay condición, usar relación de tabla
-    relation = db.query(QuestionTableRelation).filter_by(question_id=question_id).first()
-    if not relation:
-        raise HTTPException(status_code=404, detail="No se encontró relación para esta pregunta")
-
-    # Campo alimentado por el USUARIO LOGUEADO — ver nota en
-    # get_related_or_filtered_answers_optimized.
-    if relation.logged_user_part:
-        return {
-            "source": "usuario_logueado",
-            "logged_user_part": relation.logged_user_part,
-            "data": [],
-            "forms": [],
-            "correlations": {},
-        }
-
-    if relation.related_question_id:
-        # Obtener la pregunta relacionada
-        related_question = db.query(Question).filter_by(id=relation.related_question_id).first()
-        if not related_question:
-            raise HTTPException(status_code=404, detail="Pregunta relacionada no encontrada")
-
-        # Encontrar todos los formularios que contienen esta pregunta relacionada
-        form_questions = db.query(FormQuestion).filter_by(question_id=relation.related_question_id).all()
-        
-        if not form_questions:
-            return {
-                "source": "pregunta_relacionada",
-                "data": [],
-                "forms": [],
-                "correlations": {}
-            }
-
-        forms_data = []
-        all_unique_answers = set()
-        correlations_map = {}
-
-        for fq in form_questions:
-            form = db.query(Form).filter_by(id=fq.form_id).first()
-            if not form:
-                continue
-
-            # Obtener todas las preguntas del formulario
-            form_question_relations = db.query(FormQuestion).filter_by(form_id=form.id).all()
-            form_questions_data = []
-            
-            for fqr in form_question_relations:
-                question = db.query(Question).filter_by(id=fqr.question_id).first()
-                if question:
-                    form_questions_data.append({
-                        "id": question.id,
-                        "text": question.question_text,
-                        "type": question.question_type.value
-                    })
-
-            # Obtener todas las respuestas del formulario
-            responses = db.query(Response).filter_by(form_id=form.id).all()
-            responses_data = []
-
-            for response in responses:
-                user = db.query(User).filter_by(id=response.user_id).first()
-                
-                # Obtener todas las respuestas de esta response
-                answers = db.query(Answer).filter_by(response_id=response.id).all()
-                answers_data = []
-                
-                # NUEVO: Lista para almacenar TODAS las respuestas de la pregunta relacionada
-                related_answer_texts = []
-                response_answers_map = {}
-                
-                for answer in answers:
-                    question = db.query(Question).filter_by(id=answer.question_id).first()
-                    answer_data = {
-                        "question_id": answer.question_id,
-                        "question_text": question.question_text if question else "",
-                        "answer_text": answer.answer_text or "",
-                        "file_path": answer.file_path or ""
-                    }
-                    answers_data.append(answer_data)
-                    
-                    # Si esta es una respuesta de la pregunta relacionada, guardarla
-                    if answer.question_id == relation.related_question_id and answer.answer_text:
-                        related_answer_texts.append(answer.answer_text)
-                    
-                    # Agregar al mapa de respuestas para correlaciones
-                    if answer.answer_text:
-                        response_answers_map[answer.question_id] = answer.answer_text
-
-                # CORRECCIÓN: Procesar TODAS las respuestas de la pregunta relacionada
-                for related_answer_text in related_answer_texts:
-                    # Agregar al conjunto de respuestas únicas
-                    all_unique_answers.add(related_answer_text)
-                    
-                    # Crear/actualizar correlaciones
-                    if related_answer_text not in correlations_map:
-                        correlations_map[related_answer_text] = {}
-                    
-                    # Agregar correlaciones con otras respuestas del mismo response
-                    for q_id, answer_text in response_answers_map.items():
-                        if q_id != relation.related_question_id:
-                            if q_id not in correlations_map[related_answer_text]:
-                                correlations_map[related_answer_text][q_id] = answer_text
-
-                # Obtener estado de aprobación
-                latest_approval = db.query(ResponseApproval)\
-                    .filter_by(response_id=response.id)\
-                    .order_by(ResponseApproval.sequence_number.desc())\
-                    .first()
-                
-                approval_status = {
-                    "status": latest_approval.status.value if latest_approval else "pendiente",
-                    "message": latest_approval.message or "" if latest_approval else ""
-                }
-
-                response_data = {
-                    "response_id": response.id,
-                    "status": response.status.value,
-                    "user": {
-                        "id": user.id,
-                        "name": user.name,
-                        "email": user.email,
-                        "num_document": user.num_document
-                    } if user else None,
-                    "submitted_at": response.submitted_at.isoformat(),
-                    "answers": answers_data,
-                    "approval_status": approval_status
-                }
-                responses_data.append(response_data)
-
-            form_data = {
-                "form_id": form.id,
-                "title": form.title,
-                "description": form.description,
-                "questions": form_questions_data,
-                "responses": responses_data
-            }
-            forms_data.append(form_data)
-
-        return {
-            "source": "pregunta_relacionada",
-            "related_question": {
-                "id": related_question.id,
-                "text": related_question.question_text,
-                "type": related_question.question_type.value
-            },
-            "data": [{"name": answer} for answer in sorted(all_unique_answers) if answer],
-            "forms": forms_data,
-            "correlations": correlations_map
-        }
-
-    # Si no hay pregunta relacionada, usar tabla externa
-    name_table = relation.name_table
-    field_name = relation.field_name
-
-    valid_tables = {
-        "answers": Answer,
-        "users": User,
-        "forms": Form,
-        "options": Option,
-    }
-
-    table_translations = {
-        "users": "usuarios",
-        "forms": "formularios",
-        "answers": "respuestas",
-        "options": "opciones"
-    }
-
-    Model = valid_tables.get(name_table)
-    if not Model:
-        raise HTTPException(status_code=400, detail=f"Tabla '{name_table}' no soportada")
-
-    if not hasattr(Model, field_name):
-        raise HTTPException(status_code=400, detail=f"Campo '{field_name}' no existe en el modelo '{name_table}'")
-
-    # SECURITY (ID-006): bloquear lectura de campos sensibles aunque la
-    # QuestionTableRelation ya exista en BD apuntando a ellos (capa 2).
-    if field_name and field_name.lower() in _BLOCKED_RELATION_FIELDS:
-        logger.warning(
-            "ID-006 blocklist hit: question_id=%s name_table=%s field_name=%s relation_id=%s",
-            question_id, name_table, field_name, getattr(relation, "id", None),
-        )
-        return {
-            "source": table_translations.get(name_table, name_table),
-            "data": [],
-            "forms": [],
-            "correlations": {},
-        }
-
-    results = db.query(Model).all()
-
-    def serialize(instance):
-        return {"name": getattr(instance, field_name, None)}
-
-    return {
-        "source": table_translations.get(name_table, name_table),
-        "data": [serialize(r) for r in results if getattr(r, field_name, None)],
-        "forms": [],
-        "correlations": {}
-    }
-
 
 
 def _reconstruct_answer_rows(answers):
@@ -4747,34 +4472,88 @@ def save_form_approvals(data: FormApprovalCreateSchema, db: Session):
     db.commit()
     return newly_created_user_ids
 
-def create_response_approval(db: Session, approval_data: ResponseApprovalCreate) -> ResponseApproval:
+def participantes_que_espera(response_approval, all_ra_sorted, approval_mode):
+    """Filas que tienen que estar APROBADAS antes de que le toque a esta.
+
+    Una sola regla para el listado de pendientes (qué ve cada quien) y para el
+    servidor al firmar (auditoría 20-nov #3): antes el orden solo lo imponía la
+    pantalla y una llamada directa al API se lo saltaba.
+
+    RECIBIDOR: cuelga de uno o varios aprobadores concretos
+    (`receives_from_user_ids`). Espera a ESOS y a nadie más —da igual el modo
+    del formato y da igual quién más haya en la cadena: dos recibidores del
+    mismo aprobador reciben a la vez, no en fila—. Si alguno de sus aprobadores
+    rechaza, no hay nada que recibir.
+
+    RECIBIDOR SUELTO (sin `receives_from_user_ids`): no cuelga de un aprobador
+    sino del DILIGENCIADOR, así que no hace fila con nadie. Su `receive_timing`
+    decide a qué espera:
+      'on_submit'       → a nada: le llega al enviarse la respuesta.
+      'after_approvals' → a todos los APROBADORES obligatorios (no a los otros
+                          recibidores; si el formato no tiene aprobadores le
+                          llega al enviarse igual que con 'on_submit').
+
+    APROBADOR: en modo SECUENCIAL espera a todos los obligatorios que van
+    antes. En modo PARALELO no hay turno.
     """
-    Lógica para crear y almacenar una nueva aprobación de respuesta en la base de datos.
+    recibe_de = getattr(response_approval, "receives_from_user_ids", None) or []
+    soy_recibidor = (
+        getattr(response_approval, "participant_role", None) or "approver"
+    ) == "receiver"
 
-    Esta función construye una instancia del modelo `ResponseApproval` a partir de los datos proporcionados,
-    la guarda en la base de datos y retorna el objeto creado.
+    if recibe_de:
+        return [ra for ra in all_ra_sorted if ra.user_id in recibe_de]
+    if soy_recibidor:
+        espera = getattr(response_approval, "receive_timing", None) or "after_approvals"
+        if espera == "on_submit":
+            return []
+        return [
+            ra for ra in all_ra_sorted
+            if ra.is_mandatory
+            and (getattr(ra, "participant_role", None) or "approver") == "approver"
+        ]
+    if (approval_mode or "sequential") != "parallel":
+        sequence = response_approval.sequence_number
+        return [
+            ra for ra in all_ra_sorted
+            if ra.sequence_number < sequence and ra.is_mandatory
+        ]
+    return []
 
-    Parámetros:
-    ----------
-    db : Session
-        Sesión activa de la base de datos.
-    approval_data : ResponseApprovalCreate
-        Datos necesarios para crear el objeto `ResponseApproval`.
 
-    Retorna:
-    -------
-    ResponseApproval
-        Objeto persistido con los datos de aprobación.
+def requisitos_sin_cumplir(db: Session, form_id: int, response_id: int, approver_user_id: int):
+    """Títulos de los formatos requeridos que este aprobador no ha enviado.
 
-    Excepciones:
-    -----------
-    Cualquier excepción lanzada durante el proceso será manejada por la función que la invoca.
+    Mismo criterio que la pantalla (ApprovalDetail bloquea aprobar y rechazar):
+    cada ApprovalRequirement del formato para ese aprobador cuenta como cumplido
+    solo si su ResponseApprovalRequirement de esta respuesta tiene
+    is_fulfilled; sin fila, no está cumplido (auditoría 20-nov #4).
     """
-    new_approval = ResponseApproval(**approval_data.model_dump())
-    db.add(new_approval)
-    db.commit()
-    db.refresh(new_approval)
-    return new_approval
+    requisitos = (
+        db.query(ApprovalRequirement)
+        .options(joinedload(ApprovalRequirement.required_form))
+        .filter(
+            ApprovalRequirement.form_id == form_id,
+            ApprovalRequirement.approver_id == approver_user_id,
+        )
+        .all()
+    )
+    if not requisitos:
+        return []
+    cumplidos = {
+        rid for (rid,) in db.query(ResponseApprovalRequirement.approval_requirement_id)
+        .filter(
+            ResponseApprovalRequirement.response_id == response_id,
+            ResponseApprovalRequirement.is_fulfilled.is_(True),
+        )
+        .all()
+    }
+    return [
+        (req.required_form.title if req.required_form else f"formato {req.required_form_id}")
+        for req in requisitos if req.id not in cumplidos
+    ]
+
+
 def get_forms_pending_approval_for_user(user_id: int, db: Session):
     """
     Recupera los formularios y respuestas que requieren aprobación por parte de un usuario específico.
@@ -4906,53 +4685,12 @@ def get_forms_pending_approval_for_user(user_id: int, db: Session):
 
             sequence = response_approval.sequence_number
 
-            # ¿Ya es su turno?
-            #
-            # RECIBIDOR: cuelga de uno o varios aprobadores concretos
-            # (`receives_from_user_ids`). Espera a ESOS y a nadie más —da igual
-            # el modo del formato y da igual quién más haya en la cadena: dos
-            # recibidores del mismo aprobador reciben a la vez, no en fila—.
-            # Si alguno de sus aprobadores rechaza, no hay nada que recibir y
-            # el pendiente no le aparece nunca.
-            #
-            # RECIBIDOR SUELTO (sin `receives_from_user_ids`): no cuelga de un
-            # aprobador sino del DILIGENCIADOR, así que no hace fila con nadie.
-            # Su `receive_timing` decide a qué espera:
-            #   'on_submit'       → a nada: le llega al enviarse la respuesta.
-            #   'after_approvals' → a todos los APROBADORES obligatorios (no a
-            #                       los otros recibidores: dos sueltos reciben a
-            #                       la vez, y si el formato no tiene aprobadores
-            #                       le llega al enviarse igual que con
-            #                       'on_submit').
-            #
-            # APROBADOR: en modo SECUENCIAL espera a todos los obligatorios que
-            # van antes. En modo PARALELO no hay turno y ve su pendiente desde
-            # el inicio.
-            recibe_de = getattr(response_approval, "receives_from_user_ids", None) or []
-            approval_mode = getattr(form, "approval_mode", "sequential")
-            soy_recibidor = (
-                getattr(response_approval, "participant_role", None) or "approver"
-            ) == "receiver"
-
-            if recibe_de:
-                previos = [ra for ra in all_ra_sorted if ra.user_id in recibe_de]
-            elif soy_recibidor:
-                espera = getattr(response_approval, "receive_timing", None) or "after_approvals"
-                if espera == "on_submit":
-                    previos = []
-                else:
-                    previos = [
-                        ra for ra in all_ra_sorted
-                        if ra.is_mandatory
-                        and (getattr(ra, "participant_role", None) or "approver") == "approver"
-                    ]
-            elif approval_mode != "parallel":
-                previos = [
-                    ra for ra in all_ra_sorted
-                    if ra.sequence_number < sequence and ra.is_mandatory
-                ]
-            else:
-                previos = []
+            # ¿Ya es su turno? La regla vive en participantes_que_espera(),
+            # la misma que aplica el servidor al firmar.
+            previos = participantes_que_espera(
+                response_approval, all_ra_sorted,
+                getattr(form, "approval_mode", "sequential"),
+            )
 
             if not all(pa.status == ApprovalStatus.aprobado for pa in previos):
                 continue  # Todavía no le toca
@@ -5884,7 +5622,6 @@ def build_email_html_approvers(aprobacion_info: dict, es_recibidor: bool = False
     return html
 
 
-
 def send_mails_to_next_supporters(response_id: int, db: Session):
     aprobacion_info = get_next_mandatory_approver(response_id=response_id, db=db)
     siguientes = aprobacion_info.get("siguientes_aprobadores", [])
@@ -6328,7 +6065,6 @@ async def send_form_action_emails_background(form_id: int, current_user_id: int,
                     logger.error(f"❌ Error al enviar correo a {recipient}: {str(e)}")
 
 
-
         logger.info(f"✅ Proceso completado para formulario {form_id}. Resultado: {results}")
         
     except Exception as e:
@@ -6427,12 +6163,66 @@ async def update_response_approval_status(
     )
     response_approval = base_q.filter(ResponseApproval.user_id == user_id).first()
     if not response_approval:
-        # El que actúa no tiene fila propia en este paso (admin/override, flujos
-        # que resuelven aprobaciones por otras rutas): comportamiento anterior.
+        # El que actúa no tiene fila propia en este paso. Antes cualquiera
+        # tomaba la fila de otro y la firmaba a su nombre (auditoría 20-nov #1).
+        # Ahora solo admin/creator pueden actuar por otro, y queda registrado
+        # quién lo hizo en acted_by_user_id.
+        if getattr(current_user, "user_type", None) not in (UserType.admin, UserType.creator):
+            existe_paso = base_q.first() is not None
+            raise HTTPException(
+                status_code=403 if existe_paso else 404,
+                detail=(
+                    "No eres aprobador de este paso. Solo la persona asignada puede firmarlo."
+                    if existe_paso else "ResponseApproval not found"
+                ),
+            )
         response_approval = base_q.first()
 
     if not response_approval:
         raise HTTPException(status_code=404, detail="ResponseApproval not found")
+
+    # ── Turno y formatos requeridos (auditoría 20-nov #3 y #4) ─────────────
+    # Antes solo la pantalla escondía el botón; una llamada directa al API
+    # aprobaba fuera de orden o sin el formato requerido. Se aplica a aprobar y
+    # a rechazar (la pantalla bloquea los dos), con las mismas reglas que el
+    # listado de pendientes. Si un admin/creator actúa por otro, se mira el
+    # turno y los requisitos de la fila que firma, no los suyos.
+    if update_data.status in ("aprobado", "rechazado"):
+        _resp = response_approval.response or db.get(Response, response_id)
+        _form = _resp.form if _resp else None
+        _todas = sorted(
+            db.query(ResponseApproval)
+            .filter(ResponseApproval.response_id == response_id)
+            .all(),
+            key=lambda a: a.sequence_number,
+        )
+        _faltan = [
+            ra for ra in participantes_que_espera(
+                response_approval, _todas,
+                getattr(_form, "approval_mode", "sequential") if _form else "sequential",
+            )
+            if ra.status != ApprovalStatus.aprobado
+        ]
+        if _faltan:
+            if any(ra.status == ApprovalStatus.rechazado for ra in _faltan):
+                detalle = "Un paso anterior fue rechazado; esta respuesta ya no sigue en la cadena."
+            else:
+                _nombres = ", ".join(
+                    dict.fromkeys((ra.user.name if ra.user else f"usuario {ra.user_id}") for ra in _faltan)
+                )
+                detalle = f"Todavía no es tu turno: falta la firma de {_nombres}."
+            raise HTTPException(status_code=409, detail=detalle)
+
+        if _form is not None:
+            _pendientes = requisitos_sin_cumplir(db, _form.id, response_id, response_approval.user_id)
+            if _pendientes:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Antes de aprobar o rechazar hay que enviar el formato requerido: "
+                        + ", ".join(_pendientes) + "."
+                    ),
+                )
 
     # ── Validación de coherencia firm_mode + firm_answer_id ────────────────
     # Reglas:
@@ -6511,6 +6301,8 @@ async def update_response_approval_status(
     response_approval.status = update_data.status
     response_approval.reviewed_at = localize_to_bogota(update_data.reviewed_at or datetime.utcnow())
     response_approval.message = update_data.message
+    # Quién firmó de verdad (igual a user_id salvo que un admin/creator actúe por otro).
+    response_approval.acted_by_user_id = user_id
 
     db.commit()
     db.refresh(response_approval)
@@ -7836,15 +7628,26 @@ def analyze_form_relations(db: Session, form_id: int):
 
 
 def get_response_details_logic(db: Session):
-    responses = db.query(Response).all()
+    # Auditoría 18-nov A11. Antes:
+    #  - restaba datetime.now() (sin zona) menos submitted_at (con zona): TypeError
+    #    en la primera respuesta, el job lo tragaba y el correo de vencidas
+    #    nunca salía;
+    #  - cargaba la tabla responses completa, aunque solo cuentan las que tienen
+    #    algún paso pendiente;
+    #  - sin respuestas lanzaba un 404 dentro de un job programado.
+    responses = (
+        db.query(Response)
+        .filter(Response.id.in_(
+            db.query(ResponseApproval.response_id)
+            .filter(ResponseApproval.status == ApprovalStatus.pendiente)
+        ))
+        .all()
+    )
 
     if not responses:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No se encontraron respuestas pendientes."
-        )
+        return []
 
-    fecha_actual = datetime.now()
+    fecha_actual = get_bogota_time()
     resultados = []
 
     # Diccionario para acumular aprobaciones vencidas por formulario
@@ -8041,186 +7844,6 @@ def create_email_config(db: Session, email_config: EmailConfigCreate):
 
 def get_all_email_configs(db: Session):
     return db.query(EmailConfig).all()
-
-def process_responses_with_history(responses: List[Response], db: Session) -> List[Dict]:
-    """
-    Procesa una lista de respuestas incluyendo su historial de cambios.
-    
-    Args:
-        responses (List[Response]): Lista de respuestas a procesar
-        db (Session): Sesión de la base de datos
-        
-    Returns:
-        List[Dict]: Lista de respuestas formateadas con historial cuando aplique
-    """
-    if not responses:
-        return []
-    
-    # Obtener todos los historiales de respuestas
-    response_ids = [r.id for r in responses]
-    
-    history_stmt = select(AnswerHistory).where(AnswerHistory.response_id.in_(response_ids))
-    histories = db.execute(history_stmt).scalars().all()
-    
-    # Obtener todos los IDs de respuestas (previous y current) del historial
-    all_answer_ids = set()
-    for history in histories:
-        if history.previous_answer_id:
-            all_answer_ids.add(history.previous_answer_id)
-        all_answer_ids.add(history.current_answer_id)
-    
-    # Obtener todas las respuestas del historial con sus preguntas
-    historical_answers = {}
-    if all_answer_ids:
-        answer_stmt = (
-            select(Answer)
-            .where(Answer.id.in_(all_answer_ids))
-            .options(joinedload(Answer.question))
-        )
-        historical_answer_list = db.execute(answer_stmt).unique().scalars().all()
-        
-        # Crear mapeo de answer_id -> Answer
-        for answer in historical_answer_list:
-            historical_answers[answer.id] = answer
-    
-    # Crear mapeo de current_answer_id -> history
-    history_map = {}
-    # Crear conjunto de previous_answer_ids para saber cuáles no mostrar individualmente
-    previous_answer_ids = set()
-    
-    for history in histories:
-        history_map[history.current_answer_id] = history
-        if history.previous_answer_id:
-            previous_answer_ids.add(history.previous_answer_id)
-    
-    def build_answer_chain(current_answer_id: int, max_depth: int = 5) -> List[Dict]:
-        """
-        Construye la cadena completa de historial para una respuesta.
-        Retorna una lista ordenada desde la más antigua hasta la más reciente.
-        """
-        chain = []
-        seen_ids = set()
-        current_id = current_answer_id
-        
-        # Primero agregamos la respuesta actual
-        if current_id in historical_answers:
-            current_answer = historical_answers[current_id]
-            chain.append({
-                "type": "current",
-                "answer_text": current_answer.answer_text,
-                "file_path": current_answer.file_path,
-                "answer_id": current_answer.id
-            })
-            seen_ids.add(current_id)
-        
-        # Luego buscamos hacia atrás en el historial
-        depth = 0
-        while current_id in history_map and depth < max_depth:
-            history_entry = history_map[current_id]
-            if history_entry.previous_answer_id and history_entry.previous_answer_id not in seen_ids:
-                previous_id = history_entry.previous_answer_id
-                if previous_id in historical_answers:
-                    previous_answer = historical_answers[previous_id]
-                    chain.append({
-                        "type": "previous",
-                        "answer_text": previous_answer.answer_text,
-                        "file_path": previous_answer.file_path,
-                        "answer_id": previous_answer.id
-                    })
-                    seen_ids.add(previous_id)
-                    current_id = previous_id
-                    depth += 1
-                else:
-                    break
-            else:
-                break
-        
-        # Invertir para que el orden sea: más antigua → más reciente
-        chain.reverse()
-        return chain
-    
-    # Procesar cada respuesta
-    result = []
-    for response in responses:
-        approval_result = get_response_approval_status(response.approvals)
-        
-        # Procesar las respuestas considerando el historial
-        processed_answers = []
-        
-        for answer in response.answers:
-            # Si esta respuesta es una respuesta anterior en el historial, saltarla
-            # (ya será incluida en el objeto con historial)
-            if answer.id in previous_answer_ids:
-                continue
-                
-            # Verificar si esta respuesta tiene historial
-            if answer.id in history_map:
-                history = history_map[answer.id]
-                
-                # Construir la cadena completa de historial
-                answer_chain = build_answer_chain(answer.id)
-                
-                # Crear objeto con historial completo
-                answer_with_history = {
-                    "question_id": answer.question.id,
-                    "question_text": answer.question.question_text,
-                    "question_type": answer.question.question_type,
-                    "has_history": True,
-                    "updated_at": history.updated_at,
-                    "answers": answer_chain
-                }
-                
-                processed_answers.append(answer_with_history)
-                    
-            else:
-                # Respuesta sin historial
-                answer_without_history = {
-                    "question_id": answer.question.id,
-                    "question_text": answer.question.question_text,
-                    "question_type": answer.question.question_type,
-                    "has_history": False,
-                    "answer_text": answer.answer_text,
-                    "file_path": answer.file_path,
-                    "answer_id": answer.id
-                }
-                
-                processed_answers.append(answer_without_history)
-
-        # Formatear respuesta completa
-        formatted_response = {
-            "response_id": response.id,
-            "repeated_id": response.repeated_id,
-            "submitted_at": response.submitted_at,
-            "approval_status": approval_result["status"],
-            "message": approval_result["message"],
-            "answers": processed_answers,
-            "approvals": [
-                {
-                    "approval_id": ap.id,
-                    "sequence_number": ap.sequence_number,
-                    "is_mandatory": ap.is_mandatory,
-                    "reconsideration_requested": ap.reconsideration_requested,
-                    "status": ap.status.value,
-                    "reviewed_at": ap.reviewed_at,
-                    "message": ap.message,
-                    # Aprobador o recibidor: a quien recibe no se le dice que
-                    # "aprobó".
-                    "participant_role": getattr(ap, "participant_role", None) or "approver",
-                    "user": {
-                        "id": ap.user.id,
-                        "name": ap.user.name,
-                        "email": ap.user.email,
-                        "nickname": ap.user.nickname,
-                        "num_document": ap.user.num_document
-                    }
-                }
-                for ap in response.approvals
-            ]
-        }
-        
-        result.append(formatted_response)
-    
-    return result
 
 
 def create_user_category(db: Session, category: UserCategoryCreate):
@@ -8574,18 +8197,6 @@ def delete_form_category(db: Session, category_id: int, force: bool = False):
         )
 
 # Obtener ruta completa (breadcrumb)
-def get_category_path(db: Session, category_id: int) -> List[FormCategoryResponse]:
-    path = []
-    current = db.query(FormCategory).filter(FormCategory.id == category_id).first()
-    
-    while current:
-        path.insert(0, current)
-        if current.parent_id:
-            current = db.query(FormCategory).filter(FormCategory.id == current.parent_id).first()
-        else:
-            break
-    
-    return path
 
 def toggle_form_status(db: Session, form_id: int, is_enabled: bool):
     """
@@ -8742,57 +8353,73 @@ def get_all_bitacora_formatos(db: Session):
     - Categoría del formato
     - Usuario que respondió
     - Preguntas y respuestas asociadas
+
+    Auditoría 20-nov #8: antes hacía 6 consultas por registro y, dentro del
+    ciclo, `logger.info(data)` escribía la lista acumulada completa en cada
+    vuelta (cuadrático); con la base de SFI pasaba de 90 s. Ahora son 4
+    consultas en total y la salida es la misma.
     """
-    bitacoras = db.query(RelationBitacora).all()
-    data = []
-
-    for rel in bitacoras:
-        response = db.query(Response).filter(Response.id == rel.id_response).first()
-        if not response:
-            continue
-
-        user = db.query(User).filter(User.id == response.user_id).first()
-        form = db.query(Form).filter(Form.id == response.form_id).first()
-
-        # ✅ Obtener la categoría del formato (si existe)
-        categoria_form = None
-        if form and form.id_category:
-            categoria_obj = db.query(FormCategory).filter(FormCategory.id == form.id_category).first()
-            categoria_form = categoria_obj.name if categoria_obj else "Sin categoría"
-        
-          # ✅ Obtener las palabras clave del formato
-        palabras_obj = (
-            db.query(PalabrasClave)
-            .filter(PalabrasClave.form_id == form.id)
-            .first()
-            if form else None
+    filas = (
+        db.query(
+            RelationBitacora.id,
+            RelationBitacora.created_at,
+            Response.form_id,
+            User.id.label("uid"),
+            User.name.label("usuario"),
+            Form.id.label("fid"),
+            Form.title.label("formato"),
+            Form.id_category,
+            FormCategory.name.label("categoria"),
         )
-        palabras_clave = palabras_obj.keywords.split(",") if palabras_obj and palabras_obj.keywords else []
+        .join(Response, Response.id == RelationBitacora.id_response)
+        .outerjoin(User, User.id == Response.user_id)
+        .outerjoin(Form, Form.id == Response.form_id)
+        .outerjoin(FormCategory, FormCategory.id == Form.id_category)
+        .order_by(RelationBitacora.id)
+        .all()
+    )
+    if not filas:
+        return []
 
+    # Preguntas y respuestas de todos los registros, en una sola consulta.
+    qa_por_rel = {}
+    for qa in (
+        db.query(
+            QuestionAndAnswerBitacora.id_relation_bitacora,
+            QuestionAndAnswerBitacora.question,
+            QuestionAndAnswerBitacora.answer,
+        )
+        .filter(QuestionAndAnswerBitacora.id_relation_bitacora.in_([f.id for f in filas]))
+        .order_by(QuestionAndAnswerBitacora.id)
+    ):
+        qa_por_rel.setdefault(qa.id_relation_bitacora, []).append(
+            {"pregunta": qa.question, "respuesta": qa.answer}
+        )
 
-        # ✅ Obtener todas las preguntas y respuestas asociadas
-        qa_items = db.query(QuestionAndAnswerBitacora).filter(
-            QuestionAndAnswerBitacora.id_relation_bitacora == rel.id
-        ).all()
+    # Palabras clave por formato (la primera fila de cada uno, como antes).
+    palabras_por_form = {}
+    form_ids = {f.fid for f in filas if f.fid is not None}
+    if form_ids:
+        for pc in (
+            db.query(PalabrasClave.form_id, PalabrasClave.keywords)
+            .filter(PalabrasClave.form_id.in_(form_ids))
+            .order_by(PalabrasClave.id)
+        ):
+            if pc.form_id not in palabras_por_form:
+                palabras_por_form[pc.form_id] = pc.keywords.split(",") if pc.keywords else []
 
-        preguntas_respuestas = [
-            {"pregunta": qa.question, "respuesta": qa.answer} for qa in qa_items
-        ]
-
-        # ✅ Construir el objeto de salida
-        data.append({
-            "id": rel.id,
-            "formato": form.title if form else "Desconocido",
-            "categoria_form": categoria_form or "Sin categoría",
-            "usuario": user.name if user else "Anónimo",
-            "respuestas": preguntas_respuestas,
-            "palabras_clave": palabras_clave, 
-            "created_at": rel.created_at,
-        })
-        
-        logger.info(data)
-
-    return data
+    return [
+        {
+            "id": f.id,
+            "formato": f.formato if f.fid is not None else "Desconocido",
+            "categoria_form": f.categoria or "Sin categoría",
+            "usuario": f.usuario if f.uid is not None else "Anónimo",
+            "respuestas": qa_por_rel.get(f.id, []),
+            "palabras_clave": palabras_por_form.get(f.fid, []) if f.fid is not None else [],
+            "created_at": f.created_at,
+        }
+        for f in filas
+    ]
 
 # def atender_y_finalizar_service(evento_id: int, usuario: str, num_document: str, db: Session):
 #     """Marca un evento como atendido y finalizado por un usuario."""

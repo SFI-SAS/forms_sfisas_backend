@@ -13,6 +13,9 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import FormRutConfig, RutSubmission, User
 from app.core.security import get_current_user
+from app.core.uploads import (
+    MAX_UPLOAD_SIZE, RUT_MIMES, UPLOAD_HEAD, detect_upload_type, save_upload_limited,
+)
 from app.api.controllers.mail import (
     _base_email_html, _p, _callout, _new_msg, _send_msg,
 )
@@ -108,18 +111,19 @@ async def upload_rut(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Guardar archivo
-    ext = os.path.splitext(file.filename or "")[1] or ".pdf"
+    # Guardar archivo (auditoría 20-nov #9): tipo real por magic bytes (PDF o
+    # imagen), la extensión sale de ahí y no del nombre que manda el cliente,
+    # y se escribe por trozos cortando a los 25 MB sin cargarlo entero.
+    head = await file.read(UPLOAD_HEAD)
+    detected = detect_upload_type(head, file.filename or "")
+    if detected is None or detected[0] not in RUT_MIMES:
+        raise HTTPException(status_code=415, detail="El RUT debe ser un PDF o una imagen (PNG, JPG o WebP).")
+    ext = detected[1]
     unique_name = f"rut_{uuid.uuid4().hex}{ext}"
     file_path = os.path.join(UPLOAD_FOLDER, unique_name)
 
     os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-    content = await file.read()
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Archivo excede 25 MB")
-
-    with open(file_path, "wb") as f:
-        f.write(content)
+    await save_upload_limited(file, file_path, head, MAX_UPLOAD_SIZE)
 
     # Buscar config de correo
     config = db.query(FormRutConfig).filter(FormRutConfig.form_id == form_id).first()
@@ -153,9 +157,10 @@ async def upload_rut(
             )
             msg.add_alternative(html, subtype="html")
 
-            import mimetypes
-            mt, _ = mimetypes.guess_type(file.filename or "")
-            main, sub = ("application", "octet-stream") if not mt else mt.split("/")
+            # Ya validado y con tope de 25 MB: se relee del disco para adjuntarlo.
+            with open(file_path, "rb") as fh:
+                content = fh.read()
+            main, sub = detected[0].split("/")
             msg.add_attachment(
                 content, maintype=main, subtype=sub,
                 filename=file.filename or unique_name,

@@ -17,18 +17,47 @@ from app.models import (Answer, EmailConfig, Form, FormApproval, FormModerators,
                         FormMovimientos, FormTemplate, DownloadTemplate,
                         Profile, ProfileCategory, ProfileForm, ProfileUser,
                         Response, ResponseApproval, User, UserCategory, UserType)
-from app.crud import _extract_style_config, _serialize_answers, create_email_config, create_user, create_user_category, create_user_with_random_password, delete_user_category_by_id, fetch_all_users, fetch_users_selectable, generate_random_password, get_all_email_configs, get_all_user_categories, get_user, get_user_by_document, prepare_and_send_file_to_emails, update_user, get_user_by_email, get_users, update_user_info_in_db
+from app.crud import (
+    _extract_style_config,
+    _serialize_answers,
+    create_email_config,
+    create_user,
+    create_user_category,
+    create_user_with_random_password,
+    delete_user_category_by_id,
+    fetch_all_users,
+    fetch_users_selectable,
+    generate_random_password,
+    get_all_email_configs,
+    get_all_user_categories,
+    get_user,
+    get_user_by_document,
+    prepare_and_send_file_to_emails,
+    update_user,
+    get_users,
+    update_user_info_in_db,
+)
 from app.schemas import EmailConfigCreate, EmailConfigResponse, EmailConfigUpdate, EmailStatusUpdate, UpdateRecognitionId, UpdateUserCategory, UserAdminUpdate, UserBaseCreate, UserCategoryCreate, UserCategoryResponse, UserCreate, UserDetailResponse, UserResponse, UserSelfUpdate, UserUpdate, UserUpdateInfo
 from app.core.security import get_current_user, hash_password, require_roles
 from app.api.controllers.password_reset_mail import send_password_reset_email
 
 router = APIRouter()
 
+def _es_rol_admin(valor) -> bool:
+    """True si `valor` es el rol admin. El cuerpo trae el UserType de schemas y
+    la base el de models: son enums distintos y `==` entre ellos siempre da
+    False, así que se compara por el valor."""
+    return getattr(valor, "value", valor) == UserType.admin.value
+
+
 @router.post("/", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def create_user_endpoint(
-    user: UserCreate,
+    # Auditoría 20-nov #14: el rol va como dependencia (se evalúa antes que el
+    # cuerpo); antes un usuario simple con cuerpo incompleto recibía el 422 con
+    # el esquema en vez del 403.
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
+    user: UserCreate = Body(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ):
     """
     Endpoint para registrar un nuevo usuario en el sistema.
@@ -55,6 +84,12 @@ def create_user_endpoint(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Solo admin o creator pueden crear usuarios",
+        )
+    # Auditoría 18-nov C2: un creator creaba cuentas admin y así se promovía.
+    if current_user.user_type != UserType.admin and _es_rol_admin(user.user_type):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo un administrador puede crear otro administrador.",
         )
     hashed_password = hash_password(user.password)
     user_data = user.model_copy(update={"password": hashed_password})
@@ -103,14 +138,13 @@ def get_user_endpoint(
     if current_user.id != user_id and current_user.user_type not in [UserType.creator, UserType.admin]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="User does not have permission to update this user"
+            detail="No tienes permiso para ver este usuario."
         )
 
     user = get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return user
-
 
 
 @router.get("/{form_id}/questions-answers/pdf/user")
@@ -225,114 +259,6 @@ def download_user_responses_pdf(
 # ═══════════════════════════════════════════════════════
 # VARIANTE: PDF de un usuario específico (admin/creator)
 # ═══════════════════════════════════════════════════════
-
-@router.get("/{form_id}/questions-answers/pdf/user/{id_user}")
-def download_user_responses_pdf_by_admin(
-    form_id: int,
-    id_user: int,
-    orientation: str = Query(
-        "landscape",
-        pattern="^(landscape|portrait)$",
-        description="Vertical u horizontal, igual que en el PDF de una respuesta.",
-    ),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Genera PDF con las respuestas de un usuario específico.
-    Solo para admin/creator.
-    """
-    from sqlalchemy.orm import joinedload
-
-
-    if current_user.user_type.name not in [UserType.creator.name, UserType.admin.name]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No tienes permisos"
-        )
-
-    form = db.query(Form).filter(Form.id == form_id).first()
-    if not form:
-        raise HTTPException(status_code=404, detail="Formulario no encontrado")
-
-    form_design = form.form_design
-    if isinstance(form_design, str):
-        import json
-        try:
-            form_design = json.loads(form_design)
-        except json.JSONDecodeError:
-            form_design = None
-
-    if not form_design or not isinstance(form_design, list) or len(form_design) == 0:
-        raise HTTPException(status_code=400, detail="Formulario sin diseño disponible")
-
-    responses = (
-        db.query(Response)
-        .filter(Response.form_id == form_id, Response.user_id == id_user)
-        .order_by(Response.submitted_at.desc())
-        .all()
-    )
-
-    if not responses:
-        raise HTTPException(status_code=404, detail="No se encontraron respuestas")
-
-    latest = responses[0]
-
-    answers_orm = (
-        db.query(Answer)
-        .options(joinedload(Answer.question))
-        .filter(Answer.response_id == latest.id)
-        .all()
-    )
-
-    answers = []
-    for ans in answers_orm:
-        answers.append({
-            "id_answer":               ans.id,
-            "question_id":             ans.question_id,
-            "question_text":           ans.question.question_text if ans.question else "",
-            "question_type":           ans.question.question_type.value if (
-                                           ans.question and ans.question.question_type
-                                       ) else "text",
-            "answer_text":             ans.answer_text or "",
-            "file_path":               ans.file_path or "",
-"repeated_id":             getattr(ans, "repeated_id", None),
-            "form_design_element_id":  getattr(ans, "form_design_element_id", None),
-            "repeater_row_index":      getattr(ans, "repeater_row_index", None),
-            "parent_row_index":        getattr(ans, "parent_row_index", None),
-            "parent_repeated_id":      getattr(ans, "parent_repeated_id", None),
-        })
-
-    style_config = None
-    for item in form_design:
-        props = item.get("props") or {}
-        if props.get("styleConfig"):
-            style_config = props["styleConfig"]
-            break
-        if item.get("headerTable") and not item.get("type"):
-            style_config = item
-            break
-
-    target_user = db.query(User).filter(User.id == id_user).first()
-    user_name = target_user.name if target_user else f"Usuario_{id_user}"
-
-    output = generate_form_pdf(
-        form_design=form_design,
-        answers=answers,
-        style_config=style_config,
-        form_title=form.title,
-        response_id=latest.id,
-        orientation=orientation,
-    )
-
-    safe_name = "".join(c for c in user_name if c.isalnum() or c in " _-")
-    filename = f"Respuesta_{safe_name}_{form.title.replace(' ', '_')}_{form_id}.pdf"
-
-    return StreamingResponse(
-        output,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
-    )
 
 
 # ═══════════════════════════════════════════════════════
@@ -661,6 +587,23 @@ def update_user_endpoint(
     if is_self:
         update_data.pop("user_type", None)
 
+    # Check 4 (auditoría 18-nov C2): el creator editaba a cualquiera con el
+    # esquema de admin. Podía dar el rol admin a otra cuenta o cambiarle el
+    # correo y la contraseña a un admin y entrar como él. Lo que toca a un
+    # administrador queda solo para administradores.
+    if not is_self and current_user.user_type != UserType.admin:
+        objetivo = db.get(User, user_id)
+        if objetivo is not None and objetivo.user_type == UserType.admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Solo un administrador puede modificar la cuenta de otro administrador.",
+            )
+        if _es_rol_admin(update_data.get("user_type")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Solo un administrador puede dar el rol de administrador.",
+            )
+
     # Aplicar cambios (update_user hashea password si viene)
     updated_user = update_user(db=db, user_id=user_id, user=update_data)
     if not updated_user:
@@ -671,53 +614,6 @@ def update_user_endpoint(
     return updated_user
 
     
-@router.get("/by-email/{email}", response_model=UserResponse)
-def get_user_by_email_endpoint(
-    email: str,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Obtiene la información de un usuario a partir de su correo electrónico.
-
-    Solo los usuarios con rol `creator` o `admin` pueden utilizar este endpoint para buscar
-    otros usuarios por su email.
-
-    Parámetros:
-    -----------
-    email : str
-        Correo electrónico del usuario que se desea buscar.
-
-    db : Session
-        Sesión activa de base de datos.
-
-    current_user : User
-        Usuario autenticado que realiza la solicitud.
-
-    Retorna:
-    --------
-    UserResponse
-        Objeto con la información del usuario encontrado.
-
-    Lanza:
-    ------
-    HTTPException 403:
-        Si el usuario autenticado no tiene permisos para buscar por correo.
-
-    HTTPException 404:
-        Si no se encuentra un usuario con el correo especificado.
-    """
-    # Los creators pueden buscar usuarios por correo electrónico
-    if current_user.user_type not in [UserType.creator, UserType.admin]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User does not have permission to search for users by email"
-        )
-
-    user = get_user_by_email(db, email)
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return user
 
 @router.get("/", response_model=List[UserResponse])
 def list_users_endpoint(
@@ -918,8 +814,22 @@ async def send_file_to_emails(
         raise HTTPException(status_code=400, detail="Archivo no proporcionado.")
 
     result = prepare_and_send_file_to_emails(file, emails,name_form, current_user.id,db )
-    return JSONResponse(content=result)
 
+    # Auditoría 20-nov #12: antes respondía 200 aunque el correo no saliera, y
+    # quien no leía `failed` decía "enviado". Ahora:
+    #   - todos salieron      → 200
+    #   - salieron algunos    → 207 con `message` que nombra a quién no le llegó
+    #   - no salió ninguno    → 409 (no 5xx: el manejador global lo taparía)
+    fallidos = result.get("failed") or []
+    if fallidos and not result.get("success"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se pudo enviar el correo a: " + ", ".join(fallidos),
+        )
+    if fallidos:
+        result["message"] = "No se pudo enviar a: " + ", ".join(fallidos)
+        return JSONResponse(status_code=207, content=result)
+    return JSONResponse(content=result)
 
 
 @router.put("/info/update-profile")
@@ -957,7 +867,6 @@ def update_user_info(
     """
     result = update_user_info_in_db(db, current_user, update_data)
     return result
-
 
 
 @router.post("/create_user_auto_password", response_model=UserResponse, status_code=status.HTTP_201_CREATED )
@@ -1073,7 +982,6 @@ async def update_user_type(
     db.commit()
     
     return {"message": f"User type for {num_document} updated successfully", "user_type": user.user_type}
-
 
 
 @router.post("/email-config/", response_model=EmailConfigCreate)
@@ -1392,6 +1300,15 @@ def update_user_recognition_id(
             detail=f"Usuario con número de documento {data.num_document} no encontrado"
         )
     
+    # Auditoría 18-nov C2: con su propia cara en el registro de un admin, un
+    # creator firmaba facialmente como ese admin.
+    if (user.user_type == UserType.admin and user.id != current_user.id
+            and current_user.user_type != UserType.admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo un administrador puede cambiar el registro facial de otro administrador.",
+        )
+
     # Verificar si el recognition_id ya existe para otro usuario
     existing_user_with_recognition = db.query(User).filter(
         User.recognition_id == data.recognition_id,

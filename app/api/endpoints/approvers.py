@@ -274,11 +274,9 @@ async def update_response_approval(
 
         # 4. Actualizar el campo attachment_files si hay archivos
         if uploaded_files_info:
-            # Buscar el registro actualizado
-            response_approval = db.query(ResponseApproval).filter(
-                ResponseApproval.response_id == response_id,
-                ResponseApproval.sequence_number == update_data.selectedSequence
-            ).first()
+            # La fila que se acaba de firmar (antes `.first()` del paso: en
+            # paralelo los adjuntos caían en la fila de otro aprobador).
+            response_approval = db.get(ResponseApproval, updated_response_approval.id)
             
             if response_approval:
                 # Actualizar el campo de archivos adjuntos
@@ -684,8 +682,15 @@ def get_user_forms_by_approver(
     """
     try:
         
-        forms_approval_info = get_forms_by_approver(db, current_user.id)
-        
+        # Admin/creator: todos los formatos (el diseñador los usa para elegir el
+        # formato requerido). Usuario simple: solo los suyos y sin correos ajenos
+        # (auditoría 20-nov #10); si no aprueba ninguno, lista vacía, no 404.
+        ver_todo = current_user.user_type in (UserType.admin, UserType.creator)
+        forms_approval_info = get_forms_by_approver(db, current_user.id, ver_todo=ver_todo)
+
+        if not ver_todo:
+            return forms_approval_info
+
         if not forms_approval_info:
             raise HTTPException(
                 status_code=404, 
