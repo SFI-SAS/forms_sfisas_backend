@@ -113,6 +113,10 @@ class DraftClass(enum.Enum):
     version = "version"
 
 class ResponseStatus(enum.Enum):
+    # Solo se usan draft y submitted. approved/rejected existen en el tipo de
+    # Postgres pero ninguna respuesta pasa a ellos: la aprobación vive en
+    # response_approvals (auditoría 18-nov, A13, opción A). Para saber si una
+    # respuesta está aprobada: app/core/respuesta_aprobada.py.
     draft = "draft"
     submitted = "submitted"
     approved = "approved"
@@ -285,6 +289,12 @@ class Question(Base):
     # no puede coincidir con el de otra respuesta ya registrada (alcance global
     # por pregunta). Se valida en vivo al diligenciar y al guardar.
     unique_answer = Column(Boolean, nullable=False, default=False, server_default='false')
+    # Consecutivo automático (informe 22-nov, 3.2). NULL = campo normal. Si
+    # tiene valor, el servidor pone el número al ENVIAR el registro y nadie lo
+    # escribe ni lo edita. Ver app/core/consecutivos.py para las claves:
+    #   {"prefix": "PED-", "digits": 4, "with_year": true,
+    #    "reset_yearly": true, "start": 1}
+    sequence_config = Column(AutoJSON, nullable=True)
     root = Column(Boolean, nullable=False, default=False)
     id_category = Column(BigInteger, ForeignKey('question_categories.id'), nullable=True)
     # ondelete='SET NULL': borrar un alias no debe impedir borrarlo ni romper la
@@ -704,7 +714,12 @@ class QuestionFilterCondition(Base):
     # (ej: un proyecto) puede tener múltiples respuestas con estados diferentes
     # y solo importa el estado actual (la última respuesta enviada).
     use_latest_only = Column(Boolean, nullable=False, default=False, server_default='false')
-    form = relationship("Form")
+    # Operador 'no_citado' (informe 22-nov, 3.4): lista solo los valores que
+    # todavía NO aparecen en `condition_question_id` de ningún registro enviado
+    # del formato `ref_form_id` («pedidos sin entregar»: los pedidos que nadie
+    # ha citado en ENTREGA). En ese modo `expected_value` va vacío.
+    ref_form_id = Column(BigInteger, ForeignKey('forms.id', ondelete='CASCADE'), nullable=True)
+    form = relationship("Form", foreign_keys=[form_id])
     filtered_question = relationship("Question", foreign_keys=[filtered_question_id])
     source_question = relationship("Question", foreign_keys=[source_question_id])
     condition_question = relationship("Question", foreign_keys=[condition_question_id])
@@ -939,6 +954,14 @@ class RelationQuestionRule(Base):
     notification_email = Column(String(255), nullable=True)   # Email destinatario custom (campos email_notification)
     notification_message = Column(Text, nullable=True)        # Mensaje personalizado opcional
 
+    # Compromisos (informe 22-nov, 3.1). La regla ya sabía si el correo salió
+    # (`enabled`); ahora también si la tarea se hizo y a quién le queda.
+    #   done_at / done_by → cuándo y quién lo marcó cumplido (NULL = pendiente)
+    #   assigned_to       → a quién le queda; NULL = a quien diligenció
+    done_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    done_by = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    assigned_to = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -949,6 +972,22 @@ class RelationQuestionRule(Base):
         foreign_keys=[id_response],
         back_populates="question_rules"
     )
+
+class FormSequence(Base):
+    """Contador del consecutivo automático (informe 22-nov, 3.2).
+
+    Una fila por (formato, campo, periodo). `period` es el año cuando el
+    consecutivo reinicia cada año, o '' si nunca reinicia. Se toma con
+    SELECT ... FOR UPDATE dentro de la transacción del envío, así que dos
+    envíos simultáneos no pueden sacar el mismo número.
+    """
+    __tablename__ = 'form_sequences'
+    form_id = Column(BigInteger, ForeignKey('forms.id', ondelete='CASCADE'), primary_key=True)
+    question_id = Column(BigInteger, ForeignKey('questions.id', ondelete='CASCADE'), primary_key=True)
+    period = Column(String(4), primary_key=True, default='', server_default='')
+    next_value = Column(BigInteger, nullable=False, default=1, server_default='1')
+    updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
 
 class SignatureCodePerson(Base):
     """Firmante que NO acepta el registro biométrico y firma con un código.

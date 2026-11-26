@@ -119,6 +119,7 @@ class QuestionFilterConditionInfo(BaseModel):
     condition_question_id: int
     expected_value: str
     operator: str
+    ref_form_id: Optional[int] = None   # solo con operator='no_citado' (3.4)
 
 class QuestionLocationRelationInfo(BaseModel):
     id: int

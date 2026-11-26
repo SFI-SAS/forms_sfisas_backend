@@ -58,7 +58,7 @@ from app.schemas import (
 )
 from app.models import Answer, AnswerFileSerial, AnswerHistory, ApprovalStatus, BitacoraLogsSimple, ClasificacionBitacoraRelacion, Form, FormAnswerEditor, FormApproval, FormCategory, FormQuestion, FormatType, PalabrasClave, Question, QuestionFilterCondition, QuestionType, RelationBitacora, RelationOperationMath, Response, ResponseApproval, ResponseApprovalRequirement, ResponseStatus, UploadedFile, User, UserType
 from app.core.security import get_current_user, require_roles
-from app.core import field_access, response_scope
+from app.core import consecutivos, field_access, respuesta_aprobada, response_scope, unique_answers
 # Registro externo por enlace (correo con boton a quien no tiene usuario).
 from app.api.endpoints import external_signoff
 from typing import Dict
@@ -145,11 +145,22 @@ async def save_response(  # 🆕 Ahora es async
     
     return result
 
+def _rechazar_si_es_consecutivo(db: Session, question_id) -> None:
+    """El consecutivo automático no se escribe ni se edita a mano (informe 22-nov, 3.2)."""
+    if consecutivos.es_consecutivo(db, question_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Este campo es un consecutivo automático: lo asigna el sistema al enviar y no se puede escribir ni editar.",
+        )
+
+
 def _enforce_edit_permission(response: Response, form: Form, current_user: User, db: Session) -> None:
     """Valida si el usuario actual puede modificar answers de esta response.
 
     Reglas (en orden):
-      1. Si response.status == 'approved' → 403 (inmutable tras aprobación).
+      1. Si la respuesta ya está aprobada (todos sus aprobadores aprobaron) → 403,
+         salvo permiso de edición aprobado o admin. Ver app/core/respuesta_aprobada.py:
+         `responses.status` nunca pasa a 'approved' (A13), así que se calcula.
       2. Si response.status == 'submitted' (edición real, no creación inicial):
          a. Solo el propietario puede editar (current_user.id == response.user_id).
          b. Si form.format_type == 'cerrado', se respeta answer_editors_mode:
@@ -157,17 +168,12 @@ def _enforce_edit_permission(response: Response, form: Form, current_user: User,
               - 'all'  → permitido (propietario diligenciador)
               - 'list' → solo si está en form_answer_editors.
          c. Para abierto/semi_abierto se mantiene comportamiento legacy.
-      3. Para status='draft' o 'rejected' → no se aplica este chequeo
-         (flujos de creación inicial y reconsideración respectivamente).
+      3. Para status='draft' → no se aplica este chequeo (creación inicial).
     """
-    if response.status == ResponseStatus.approved:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Esta respuesta ya fue aprobada y no puede editarse."
-        )
+    respuesta_aprobada.exigir_editable(db, response.id, current_user)
 
     if response.status != ResponseStatus.submitted:
-        return  # draft / rejected → sin restricción aquí
+        return  # borrador → sin restricción aquí
 
     # Solo el dueño puede pedir editar.
     if response.user_id != current_user.id:
@@ -355,6 +361,20 @@ async def create_answer(
         # Una firma por codigo no se guarda con la palabra del cliente.
         _exigir_comprobante_de_firma_por_codigo(answer, form)
 
+        # Agregarle answers a una respuesta ya aprobada también es editarla
+        # (A13). Al diligenciar no aplica: sus aprobaciones están pendientes.
+        if response.status == ResponseStatus.submitted:
+            respuesta_aprobada.exigir_editable(db, response.id, current_user)
+
+        # Consecutivo automático: lo pone el servidor al enviar; lo que mande
+        # la pantalla para ese campo se ignora (informe 22-nov, 3.2).
+        if isinstance(answer.question_id, int) and consecutivos.es_consecutivo(db, answer.question_id):
+            continue
+
+        # Campo de respuesta única: el servidor lo exige, no solo la pantalla
+        # (informe 22-nov, 4.1).
+        unique_answers.exigir_unico_en_payload(db, answer, form.id)
+
         # Pasar id_relation_bitacora
         creada = await create_answer_in_db(
             answer,
@@ -491,6 +511,10 @@ async def close_response(
             )
             db.add(response_approval)
 
+        # El borrador recibe aquí su consecutivo: es el momento en que se
+        # envía (informe 22-nov, 3.2).
+        consecutivos_asignados = consecutivos.asignar(db, response_id, form.id)
+
         db.commit()
     except HTTPException:
         db.rollback()
@@ -522,7 +546,8 @@ async def close_response(
     return {
         "message": "Response submitted for approval successfully", 
         "response_id": response_id,
-        "new_status": "submitted"
+        "new_status": "submitted",
+        "consecutivos": {str(k): v for k, v in consecutivos_asignados.items()},
     }
 
 UPLOAD_FOLDER = "./documents"
@@ -896,6 +921,9 @@ def update_answer_text(payload: UpdateAnswerText, db: Session = Depends(get_db),
             form = db.query(Form).filter(Form.id == response.form_id).first()
             if form is not None:
                 _enforce_edit_permission(response, form, current_user, db)
+            _rechazar_si_es_consecutivo(db, answer.question_id)
+            unique_answers.exigir_unico(db, answer.question_id, payload.answer_text,
+                                        response.form_id, response.id)
 
         answer.answer_text = payload.answer_text
         db.commit()
@@ -1020,6 +1048,20 @@ def create_question_filter_condition(
     --------
     - 400: Si ya existe una condición con los mismos campos.
     """
+    # 'no_citado' (informe 22-nov, 3.4): el campo que cita tiene que estar en
+    # el formato donde se busca, y no hay valor esperado.
+    if condition_data.operator == "no_citado":
+        if not condition_data.ref_form_id:
+            raise HTTPException(status_code=422, detail="Falta el formato donde se busca si el valor ya fue registrado (ref_form_id).")
+        if not db.query(FormQuestion.id).filter(
+            FormQuestion.form_id == condition_data.ref_form_id,
+            FormQuestion.question_id == condition_data.condition_question_id,
+        ).first():
+            raise HTTPException(status_code=422, detail="El campo elegido no está en ese formato.")
+        condition_data.expected_value = ""
+    elif condition_data.ref_form_id:
+        condition_data.ref_form_id = None
+
     # Verificar si ya existe una condición igual
     existing = db.query(QuestionFilterCondition).filter_by(
         form_id=condition_data.form_id,
@@ -1042,6 +1084,7 @@ def create_question_filter_condition(
         expected_value=condition_data.expected_value,
         operator=condition_data.operator,
         use_latest_only=condition_data.use_latest_only,
+        ref_form_id=condition_data.ref_form_id,
     )
 
     db.add(new_condition)
@@ -1376,6 +1419,10 @@ async def create_answers(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Question with id {question_id} not found"
         )
+
+    _rechazar_si_es_consecutivo(db, question_id)
+    respuesta_aprobada.exigir_editable(db, response.id, current_user)
+    unique_answers.exigir_unico(db, question_id, answer_text, response.form_id, response.id)
     
     try:
         # Crear la nueva respuesta con todos los campos
@@ -1448,6 +1495,8 @@ async def delete_answer(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You don't have permission to delete this answer"
         )
+    # Aprobada = no se edita, salvo permiso de edición (A13).
+    respuesta_aprobada.exigir_editable(db, response.id, current_user)
  
     # Eliminar file_serial asociado si existe
     if answer.file_serial:
@@ -2638,7 +2687,13 @@ async def update_answer(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You don't have permission to modify this answer"
             )
+        # Aprobada = no se edita, salvo permiso de edición (A13).
+        respuesta_aprobada.exigir_editable(db, response.id, current_user)
         
+        _rechazar_si_es_consecutivo(db, answer.question_id)
+        unique_answers.exigir_unico(db, answer.question_id, answer_text,
+                                    response.form_id, response.id)
+
         # 3️⃣ Actualizar el texto de la respuesta
         old_text = answer.answer_text
         answer.answer_text = answer_text

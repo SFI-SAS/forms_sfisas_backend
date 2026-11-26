@@ -1835,6 +1835,8 @@ def get_form_questions(
             "question_type": question.question_type,
             "required": question.required,
             "unique_answer": getattr(question, "unique_answer", False),
+            # Consecutivo automático: la pantalla no deja escribirlo (3.2).
+            "sequence_config": getattr(question, "sequence_config", None),
             "root": question.root if hasattr(question, 'root') else False,
             "options": [
                 {"id": opt.id, "option_text": opt.option_text}
@@ -6789,7 +6791,6 @@ def get_related_last_answers(
                 Response.status.in_([
                     ResponseStatus.draft,
                     ResponseStatus.submitted,
-                    ResponseStatus.approved,
                 ]),
             )
             .order_by(Response.submitted_at.asc(), Response.id.asc())

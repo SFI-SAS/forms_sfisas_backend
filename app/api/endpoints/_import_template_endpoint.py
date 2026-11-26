@@ -32,7 +32,7 @@ from fastapi import Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import func, insert
 from sqlalchemy.orm import Session
 
-from app.core import field_access
+from app.core import consecutivos, field_access
 from app.core.plantilla_import import (
     TIPOS_FECHA, TIPOS_NO_IMPORTABLES, PlantillaInvalida, calcular_formula,
     campos_del_diseno, leer_plantilla, numero_js, parse_numero, sin_tildes, valor_a_texto,
@@ -207,6 +207,10 @@ def register_import_template_route(router):
 
         def obligatorio(campo) -> bool:
             p = campo.props
+            # El consecutivo automático lo pone el servidor: nunca falta.
+            qc = preguntas.get(campo.question_id)
+            if qc is not None and getattr(qc, "sequence_config", None):
+                return False
             return (bool(p.get("required")) and campo.element_id in con_columna
                     and campo.tipo not in TIPOS_NO_IMPORTABLES and campo.tipo != "mathoperations"
                     and not p.get("hidden") and not p.get("condiciones") and not p.get("condicion"))
@@ -256,8 +260,15 @@ def register_import_template_route(router):
             textos = list(vistos)
             campo = next(c for c in campos if c.question_id == qid)
             for k in range(0, len(textos), 1000):
-                existentes = db.query(Answer.answer_text).filter(
-                    Answer.question_id == qid, Answer.answer_text.in_(textos[k:k + 1000])).distinct().all()
+                # Mismo alcance que el resto (app/core/unique_answers.py): este
+                # formato y sin contar borradores.
+                existentes = (db.query(Answer.answer_text)
+                              .join(Response, Response.id == Answer.response_id)
+                              .filter(Answer.question_id == qid,
+                                      Answer.answer_text.in_(textos[k:k + 1000]),
+                                      Response.form_id == form_id,
+                                      Response.status != ResponseStatus.draft)
+                              .distinct().all())
                 for (t,) in existentes:
                     informe.add("error", "ya_existe", campo, unicos_filas.get((qid, t), 0), t)
                     malos.add(vistos[t])
@@ -394,8 +405,13 @@ def register_import_template_route(router):
                 } for r in ids_resp for a in aprobadores])
             filas_ans, filas_bit = [], []
             nombre = f"{current_user.name}"
+            # El consecutivo automático no se importa: lo pone el servidor
+            # (informe 22-nov, 3.2). Una columna con ese campo se ignora.
+            de_consecutivo = {qid for qid, _ in consecutivos.preguntas_consecutivo(db, form_id)}
             for r, b, i in zip(ids_resp, ids_bit, validos):
                 for a in por_registro[i]:
+                    if a["question_id"] in de_consecutivo:
+                        continue
                     filas_ans.append({"response_id": r, "question_id": a["question_id"], "answer_text": a["answer_text"],
                                       "file_path": "", "form_design_element_id": a["form_design_element_id"],
                                       "repeated_id": a["repeated_id"], "repeater_row_index": a["repeater_row_index"],
@@ -403,8 +419,13 @@ def register_import_template_route(router):
                     q = preguntas.get(a["question_id"])
                     filas_bit.append({"id_relation_bitacora": b, "name_format": form.title, "name_user": nombre,
                                       "question": (q.question_text if q else "")[:255], "answer": a["answer_text"]})
-            db.execute(insert(Answer), filas_ans)
-            db.execute(insert(QuestionAndAnswerBitacora), filas_bit)
+            if filas_ans:
+                db.execute(insert(Answer), filas_ans)
+            if filas_bit:
+                db.execute(insert(QuestionAndAnswerBitacora), filas_bit)
+            if de_consecutivo and estado == ResponseStatus.submitted:
+                for r in ids_resp:   # en orden: los números salen en el orden del archivo
+                    consecutivos.asignar(db, r, form_id)
             db.commit()
         except Exception as e:
             db.rollback()

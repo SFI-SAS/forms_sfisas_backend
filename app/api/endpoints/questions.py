@@ -2,6 +2,7 @@
 #	modified:   app/api/endpoints/questions.py
 #
 
+import json
 import logging
 import unicodedata
 import re
@@ -25,7 +26,6 @@ from app.crud import (
     update_question_table_relation_logic,
     delete_question_table_relation_logic,
     delete_question_from_db,
-    get_answers_by_question_id,
     get_filtered_questions,
     get_question_by_id_with_category,
     get_questions_by_category_id,
@@ -57,7 +57,7 @@ from app.schemas import (
     UpdateQuestionCategory,
 )
 from app.core.security import get_current_user, require_roles
-from app.core import cache_listas
+from app.core import cache_listas, consecutivos, unique_answers
 
 router = APIRouter()
 
@@ -112,36 +112,24 @@ def check_question_text(
     return {"exists": False}
 
 
-def _normalize_answer_value(value: Optional[str]) -> str:
-    """Normaliza un valor de respuesta para comparar unicidad: recorta y colapsa
-    espacios y pasa a minúsculas. No quita acentos (valores como teléfonos/correos
-    rara vez los usan y preferimos no fusionar valores legítimamente distintos)."""
-    if value is None:
-        return ""
-    return " ".join(str(value).strip().lower().split())
-
-
 @router.get("/{question_id}/answer-exists")
 def check_answer_exists(
     question_id: int,
     value: str = Query(..., min_length=1),
     exclude_response_id: Optional[int] = Query(None),
+    form_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Indica si `value` ya fue registrado para esta pregunta en CUALQUIER
-    respuesta (alcance global por pregunta). Alimenta la validación de
-    "respuestas no repetidas" al diligenciar. `exclude_response_id` ignora la
-    propia respuesta al editar."""
-    norm = _normalize_answer_value(value)
-    if not norm:
-        return {"exists": False}
-    rows = get_answers_by_question_id(db, question_id)
-    for r in rows:
-        if exclude_response_id is not None and r.response_id == exclude_response_id:
-            continue
-        if _normalize_answer_value(r.answer_text) == norm:
-            return {"exists": True, "response_id": r.response_id}
+    """Indica si `value` ya fue registrado para esta pregunta en otra respuesta
+    enviada (los borradores no cuentan). Alimenta la validación de "respuestas
+    no repetidas" al diligenciar. Con `form_id` el alcance es ese formato, que
+    es el mismo que exige el servidor al guardar (app/core/unique_answers.py);
+    sin él, toda la instalación. `exclude_response_id` ignora la propia
+    respuesta al editar."""
+    rid = unique_answers.buscar_repetido(db, question_id, value, form_id, exclude_response_id)
+    if rid is not None:
+        return {"exists": True, "response_id": rid}
     return {"exists": False}
 
 
@@ -270,6 +258,7 @@ def create_question_endpoint(
             question_type=question.question_type,
             required=question.required,
             unique_answer=getattr(question, "unique_answer", False),
+            sequence_config=_config_consecutivo(question.question_type, getattr(question, "sequence_config", None)),
             root=question.root,
             id_category=question.id_category,
             id_form=question.id_form,
@@ -1546,6 +1535,43 @@ def detect_select_relations(
     }
 
 
+def _resolver_asignado(db: Session, user_id: Optional[int], ref: Optional[str]) -> Optional[int]:
+    """Usuario al que le queda un compromiso. `ref` es lo que trae un campo del
+    registro: "Nombre (correo)" o "Nombre (#id)" (los selectores de personas),
+    un correo, un número de documento, un id o el nombre exacto."""
+    if user_id:
+        return db.query(User.id).filter(User.id == user_id).scalar()
+    texto = (ref or "").strip()
+    if not texto:
+        return None
+    m = re.search(r"\(([^()]*)\)\s*$", texto)
+    if m:
+        texto = m.group(1).strip()
+    if texto.startswith("#") and texto[1:].isdigit():
+        return db.query(User.id).filter(User.id == int(texto[1:])).scalar()
+    if "@" in texto:
+        return db.query(User.id).filter(func.lower(User.email) == texto.lower()).scalar()
+    if texto.isdigit():
+        por_doc = db.query(User.id).filter(User.num_document == texto).all()
+        if len(por_doc) == 1:
+            return por_doc[0][0]
+        return db.query(User.id).filter(User.id == int(texto)).scalar()
+    por_nombre = db.query(User.id).filter(func.lower(func.trim(User.name)) == texto.lower()).all()
+    return por_nombre[0][0] if len(por_nombre) == 1 else None
+
+
+def _dias_de_antelacion_validos(valor) -> bool:
+    """time_alert son días de antelación: entero >= 0 (como texto o número)."""
+    return str(valor).strip().isdigit()
+
+
+def _exigir_recordatorio_valido(id_response, date_notification, time_alert) -> None:
+    if id_response is None or date_notification is None:
+        raise HTTPException(422, "El recordatorio necesita el registro (id_response) y la fecha (date_notification).")
+    if time_alert is None or not _dias_de_antelacion_validos(time_alert):
+        raise HTTPException(422, "time_alert son los días de antelación: un número entero, por ejemplo \"3\".")
+
+
 @router.post(
     "/relation-question-rule",
     response_model=RelationQuestionRuleResponse
@@ -1557,6 +1583,11 @@ def create_relation_question_rule(
 ):
 
     # 🔥 VALIDACIÓN PRO (evita basura en DB)
+
+    # La tarea diaria solo procesa reglas con registro, fecha y días, y hace
+    # int() sobre time_alert: una regla sin esos datos, o con «08:00», se
+    # quedaba guardada como activa y nunca avisaba (informe 22-nov, 4.2).
+    _exigir_recordatorio_valido(payload.id_response, payload.date_notification, payload.time_alert)
 
     form_exists = db.query(Form.id).filter(
         Form.id == payload.id_form
@@ -1583,6 +1614,14 @@ def create_relation_question_rule(
             raise HTTPException(404, "La response no existe")
 
 
+    # A quién le queda el compromiso (3.1). Si no se puede resolver a un
+    # usuario, le queda a quien diligenció, como siempre.
+    asignado = _resolver_asignado(db, payload.assigned_to, payload.assigned_to_ref)
+    if asignado is not None and payload.id_response:
+        dueno = db.query(Response.user_id).filter(Response.id == payload.id_response).scalar()
+        if dueno == asignado:
+            asignado = None
+
     # 🔥 CREAR REGLA
     new_rule = RelationQuestionRule(
         id_form=payload.id_form,
@@ -1590,7 +1629,8 @@ def create_relation_question_rule(
         id_response=payload.id_response,
         date_notification=payload.date_notification,
         time_alert=payload.time_alert,
-        enabled=payload.enabled
+        enabled=payload.enabled,
+        assigned_to=asignado,
     )
 
     db.add(new_rule)
@@ -1654,7 +1694,10 @@ def create_bulk_email_notification_rules(
     if not form_exists:
         raise HTTPException(404, "El formulario no existe")
 
-    # 🔥 Validación de la response (si viene)
+    # 🔥 Validación de la response. Es obligatoria: sin ella la tarea diaria
+    # no procesa la regla (informe 22-nov, 4.2).
+    if payload.id_response is None:
+        raise HTTPException(422, "El recordatorio necesita el registro (id_response).")
     if payload.id_response:
         response_exists = db.query(Response.id).filter(
             Response.id == payload.id_response
@@ -1695,6 +1738,13 @@ def create_bulk_email_notification_rules(
             skipped.append({
                 "id_question": rule_in.id_question,
                 "reason": "Email inválido"
+            })
+            continue
+
+        if not _dias_de_antelacion_validos(rule_in.time_alert or "0"):
+            skipped.append({
+                "id_question": rule_in.id_question,
+                "reason": "time_alert debe ser un número entero de días"
             })
             continue
 
@@ -1774,7 +1824,6 @@ def get_serials_for_field(
             Response.status.in_([
                 ResponseStatus.draft,
                 ResponseStatus.submitted,
-                ResponseStatus.approved
             ])
         )
         .order_by(Response.submitted_at.desc())
@@ -2100,6 +2149,69 @@ def get_answers_map_for_serial(
     }
     
     
+def _diseño_usa_pregunta(diseño, question_id: int) -> bool:
+    """¿Algún elemento del diseño (a cualquier profundidad) apunta a la pregunta?"""
+    if isinstance(diseño, str):
+        try:
+            diseño = json.loads(diseño)
+        except (TypeError, ValueError):
+            return False
+    pendientes = [diseño]
+    objetivo = str(question_id)
+    while pendientes:
+        x = pendientes.pop()
+        if isinstance(x, dict):
+            if str(x.get("linkExternalId", "")) == objetivo:
+                return True
+            pendientes.extend(x.values())
+        elif isinstance(x, list):
+            pendientes.extend(x)
+    return False
+
+
+def _motivo_bloqueo_cambio_de_tipo(db: Session, question_id: int) -> Optional[str]:
+    """Texto del motivo si no se puede cambiar el tipo de la pregunta, o None."""
+    if db.query(Answer.id).filter(Answer.question_id == question_id).first():
+        return "el campo ya tiene respuestas guardadas."
+    vinculados = (
+        db.query(Form.id, Form.title, Form.form_design)
+        .join(FormQuestion, FormQuestion.form_id == Form.id)
+        .filter(FormQuestion.question_id == question_id)
+        .all()
+    )
+    con_diseño = [f.title for f in vinculados if f.form_design and _diseño_usa_pregunta(f.form_design, question_id)]
+    if con_diseño:
+        return ("el campo ya está ubicado en el diseño de " + ", ".join(f"«{t}»" for t in con_diseño)
+                + ". Quítalo de ese diseño o crea un campo nuevo con el tipo que necesitas.")
+    return None
+
+
+def _config_consecutivo(question_type, cfg):
+    """Valida el consecutivo automático: solo en campos de texto (informe 22-nov, 3.2)."""
+    c = consecutivos.normalizar_config(cfg)
+    if c is None:
+        return None
+    tipo = getattr(question_type, "value", question_type)
+    if str(tipo).lower() != "text":
+        raise HTTPException(status_code=422, detail="El consecutivo automático solo se puede usar en campos de texto.")
+    return c
+
+
+@router.get("/{question_id}/type-change-check")
+def check_type_change(
+    question_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """¿Se puede cambiar el tipo de este campo? Lo usa la pantalla de editar
+    campos para habilitar o no el selector, con la misma regla que aplica
+    update_question_endpoint."""
+    if not db.query(Question.id).filter(Question.id == question_id).first():
+        raise HTTPException(status_code=404, detail="Pregunta no encontrada")
+    motivo = _motivo_bloqueo_cambio_de_tipo(db, question_id)
+    return {"allowed": motivo is None, "reason": motivo}
+
+
 @router.put("/update_question_endpoint/{question_id}")
 def update_question_endpoint(
     question_id: int,
@@ -2116,18 +2228,20 @@ def update_question_endpoint(
             detail="Pregunta no encontrada"
         )
 
-    # 2. Solo bloquear el cambio de TIPO si está vinculada a formatos
+    # 2. El cambio de TIPO se bloquea solo cuando haría daño (informe 22-nov,
+    #    4.5). Antes bastaba con que estuviera vinculada a un formato, y eso
+    #    obligaba a borrar y recrear un campo recién creado, perdiendo las
+    #    operaciones, condiciones y recordatorios que apuntaban a él. Se bloquea si:
+    #    - ya tiene respuestas (quedarían guardadas con el tipo viejo), o
+    #    - ya está ubicada en el diseño de un formato: el elemento del diseño
+    #      guarda su propio tipo y quedaría desfasado.
     #    Nombre y descripción siempre se pueden editar.
     if payload.question_type is not None and payload.question_type != question.question_type:
-        linked_count = (
-            db.query(FormQuestion)
-            .filter(FormQuestion.question_id == question_id)
-            .count()
-        )
-        if linked_count > 0:
+        motivo = _motivo_bloqueo_cambio_de_tipo(db, question_id)
+        if motivo:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"No se puede cambiar el tipo: vinculada a {linked_count} formato(s)"
+                detail=f"No se puede cambiar el tipo: {motivo}"
             )
 
     # 2b. No permitir texto duplicado SOLO si el texto realmente cambia. Dejarlo
@@ -2153,6 +2267,12 @@ def update_question_endpoint(
         question.question_type = payload.question_type
     if payload.id_category is not None:
         question.id_category = payload.id_category
+    if "sequence_config" in (payload.model_fields_set or set()):
+        question.sequence_config = _config_consecutivo(question.question_type, payload.sequence_config)
+    elif payload.question_type is not None and question.sequence_config:
+        # Si deja de ser texto, deja de ser consecutivo.
+        if str(getattr(question.question_type, "value", question.question_type)).lower() != "text":
+            question.sequence_config = None
     if payload.id_form is not None:
         form_exists = db.query(Form).filter(Form.id == payload.id_form).first()
         if not form_exists:

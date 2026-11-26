@@ -424,7 +424,11 @@ def get_form_id_users(db: Session, form_id: int):
         "description": form.description,
         "created_at": form.created_at.isoformat() if hasattr(form, 'created_at') and form.created_at else None,
         "format_type": form.format_type.name if hasattr(form, 'format_type') else None,
-        "user_id": form.user_id if hasattr(form, 'user_id') else None
+        "user_id": form.user_id if hasattr(form, 'user_id') else None,
+        # Sin esto, desde fuera no se sabía si el formato es un borrador sin
+        # pedir la lista de borradores (informe 22-nov, 4.4).
+        "form_status": form.form_status.value if form.form_status else None,
+        "is_enabled": form.is_enabled,
     }
 
 def get_form(db: Session, form_id: int, user_id: int):
@@ -1176,6 +1180,14 @@ async def post_create_response(
                 db.add(response_approval)
                 approvers_created += 1
 
+        # Consecutivo automático: el número se pone al ENVIAR, en esta misma
+        # transacción (informe 22-nov, 3.2). Un borrador no gasta número; lo
+        # recibe en close-response.
+        consecutivos_asignados = {}
+        if status == ResponseStatus.submitted:
+            from app.core import consecutivos
+            consecutivos_asignados = consecutivos.asignar(db, response.id, form_id)
+
         db.commit()
         db.refresh(response)
         db.refresh(relation_bitacora)
@@ -1222,7 +1234,9 @@ async def post_create_response(
         "mode": mode,
         "mode_sequence": new_mode_sequence,
         "approvers_created": approvers_created,
-        "emails_status": "en_proceso"
+        "emails_status": "en_proceso",
+        # {question_id: valor} de los consecutivos que se pusieron al enviar.
+        "consecutivos": {str(k): v for k, v in consecutivos_asignados.items()},
     }
 
 
@@ -3130,6 +3144,29 @@ def get_related_or_filtered_answers_optimized(
         # Estructura: { source_val: { condition_val, row, response_id } }
         latest_by_source = {}
 
+        # 'no_citado' (informe 22-nov, 3.4): los valores que ya aparecen en el
+        # campo que cita, en registros ENVIADOS del otro formato. Un borrador
+        # no cuenta: la entrega no se ha hecho hasta que se envía.
+        no_citado = condition.operator == 'no_citado'
+        ya_citados = set()
+        if no_citado:
+            from app.models import ResponseStatus
+            q_citados = (
+                db.query(Answer.answer_text)
+                .join(Response, Response.id == Answer.response_id)
+                .filter(
+                    Answer.question_id == condition.condition_question_id,
+                    Answer.answer_text.isnot(None),
+                    Response.status != ResponseStatus.draft,
+                )
+            )
+            if getattr(condition, 'ref_form_id', None):
+                q_citados = q_citados.filter(Response.form_id == condition.ref_form_id)
+            ya_citados = {
+                " ".join(str(t).strip().lower().split())
+                for (t,) in q_citados.distinct().all() if t
+            }
+
         valid_answers = []
         correlations_map = {}
         response_ids_matched = set()
@@ -3139,8 +3176,26 @@ def get_related_or_filtered_answers_optimized(
 
             response_matched = False
             for row in _reconstruct_answer_rows(answers):
-                condition_val = row.get(condition.condition_question_id)
                 source_val = row.get(condition.source_question_id)
+                if no_citado:
+                    if not source_val:
+                        continue
+                    if " ".join(str(source_val).strip().lower().split()) in ya_citados:
+                        continue
+                    if use_latest:
+                        source_key = str(source_val).strip().lower()
+                        if source_key in latest_by_source:
+                            continue
+                        latest_by_source[source_key] = True
+                    response_matched = True
+                    valid_answers.append(source_val)
+                    correlations_map.setdefault(source_val, {})
+                    for q_id, answer_text in row.items():
+                        if q_id != condition.source_question_id:
+                            correlations_map[source_val].setdefault(q_id, answer_text)
+                    continue
+
+                condition_val = row.get(condition.condition_question_id)
                 if not condition_val or not source_val:
                     continue
 
@@ -8217,13 +8272,25 @@ def toggle_form_status(db: Session, form_id: int, is_enabled: bool):
     form.is_enabled = is_enabled
     db.commit()
     db.refresh(form)
-        
-    return {
+
+    resultado = {
             "message": f"Form {'enabled' if is_enabled else 'disabled'} successfully",
             "form_id": form.id,
             "title": form.title,
-            "is_enabled": form.is_enabled
+            "is_enabled": form.is_enabled,
+            "form_status": form.form_status.value if form.form_status else None,
         }
+    # Habilitar no publica: un borrador habilitado sigue sin salir en
+    # Diligenciar, porque las listas excluyen los borradores. Se dice aquí
+    # para que quien lo habilita no crea que ya se puede usar (informe
+    # 22-nov, 4.4). No se publica solo, porque publicar tiene su propio paso.
+    if is_enabled and form.form_status in (FormStatus.borrador, FormStatus.enviado):
+        resultado["aviso"] = (
+            "El formato quedó habilitado, pero sigue en "
+            + ("borrador" if form.form_status == FormStatus.borrador else "revisión")
+            + ": publícalo para que se pueda diligenciar."
+        )
+    return resultado
         
 
 def crear_palabras_clave_service(data: PalabrasClaveCreate, db: Session):
@@ -9434,7 +9501,14 @@ def get_pending_notification_rules(db: Session) -> List[Dict]:
                 else:
                     recipient_email = user.email
                     is_custom_recipient = False
-                    logger.info(f"      📮 Destinatario por defecto (user del response): {recipient_email}")
+                    # Compromiso asignado a otra persona (informe 22-nov, 3.1):
+                    # el aviso le llega a ella, no a quien diligenció.
+                    asignado_id = getattr(rule, "assigned_to", None)
+                    if asignado_id:
+                        asignado = db.query(User).filter(User.id == asignado_id).first()
+                        if asignado and asignado.email:
+                            recipient_email = asignado.email
+                    logger.info(f"      📮 Destinatario por defecto (user del response o asignado): {recipient_email}")
 
                 # Calcular días restantes hasta la fecha límite
                 days_remaining = (rule.date_notification.date() - today).days
@@ -9908,6 +9982,123 @@ def get_category_approvals(
     return query.order_by(CategoryApproval.sequence_number).all()
 
 
+# ─── Herencia de la cadena de carpeta (informe 22-nov, 4.3) ──────
+# El manual dice que los formatos de una carpeta heredan su cadena, pero la
+# copia solo pasaba al mover un formato de carpeta: si después se agregaba,
+# quitaba o reordenaba un aprobador de la carpeta, los formatos que ya
+# estaban dentro no se enteraban.
+#
+# Ahora, cada cambio en los aprobadores de la carpeta se aplica a los formatos
+# que la HEREDAN: los que no tienen aprobadores, o los que tienen exactamente
+# la cadena que tenía la carpeta antes del cambio (mismos aprobadores, orden,
+# obligatoriedad, plazo, firma y modo). Un formato con cadena propia no se
+# toca. Solo se reemplazan las filas de aprobador: los recibidores del formato
+# se quedan. Si un recibidor cuelga de un aprobador que la carpeta quitó, el
+# formato tampoco se toca, para no dejar a ese recibidor colgando de nadie.
+# Las respuestas ya enviadas no cambian: su cadena se copió al enviarlas.
+
+def _cadena_de_carpeta(db: Session, category_id: int) -> tuple:
+    filas = db.query(CategoryApproval).filter(
+        CategoryApproval.category_id == category_id,
+        CategoryApproval.is_active == True,
+    ).order_by(CategoryApproval.sequence_number, CategoryApproval.user_id).all()
+    return tuple(
+        (a.user_id, a.sequence_number, bool(a.is_mandatory), a.deadline_days,
+         a.firm_mode or "button", a.firm_source_question_id)
+        for a in filas
+    )
+
+
+def _cadena_de_formato(db: Session, form_id: int) -> tuple:
+    filas = db.query(FormApproval).filter(
+        FormApproval.form_id == form_id,
+        FormApproval.is_active == True,
+        FormApproval.participant_role == "approver",
+    ).order_by(FormApproval.sequence_number, FormApproval.user_id).all()
+    return tuple(
+        (a.user_id, a.sequence_number, bool(a.is_mandatory), a.deadline_days,
+         a.firm_mode or "button", a.firm_source_question_id)
+        for a in filas
+    )
+
+
+def formatos_que_heredan_carpeta(db: Session, category_id: int) -> dict:
+    """Foto ANTES de cambiar la carpeta: {"heredan": [form_id], "propia": [form_id]}."""
+    categoria = db.query(FormCategory).filter(FormCategory.id == category_id).first()
+    modo_carpeta = (getattr(categoria, "approval_mode", None) or "sequential") if categoria else "sequential"
+    cadena = _cadena_de_carpeta(db, category_id)
+    heredan, propia = [], []
+    for form in db.query(Form).filter(Form.id_category == category_id).all():
+        de_formato = _cadena_de_formato(db, form.id)
+        if not de_formato or (
+            de_formato == cadena and (form.approval_mode or "sequential") == modo_carpeta
+        ):
+            heredan.append(form.id)
+        else:
+            propia.append(form.id)
+    return {"heredan": heredan, "propia": propia}
+
+
+def aplicar_cadena_de_carpeta(db: Session, category_id: int, form_ids: list) -> dict:
+    """Copia la cadena ACTUAL de la carpeta a esos formatos. No hace commit."""
+    categoria = db.query(FormCategory).filter(FormCategory.id == category_id).first()
+    if not categoria or not form_ids:
+        return {"actualizados": [], "omitidos": []}
+    modo = getattr(categoria, "approval_mode", None) or "sequential"
+    aprobadores = db.query(CategoryApproval).filter(
+        CategoryApproval.category_id == category_id,
+        CategoryApproval.is_active == True,
+    ).order_by(CategoryApproval.sequence_number).all()
+    usuarios_nuevos = {a.user_id for a in aprobadores}
+
+    actualizados, omitidos = [], []
+    for form_id in form_ids:
+        form = db.query(Form).filter(Form.id == form_id).first()
+        if not form:
+            continue
+        recibidores = db.query(FormApproval).filter(
+            FormApproval.form_id == form_id,
+            FormApproval.participant_role == "receiver",
+            FormApproval.is_active == True,
+        ).all()
+        if any(
+            {int(u) for u in (r.receives_from_user_ids or []) if str(u).isdigit()} - usuarios_nuevos
+            for r in recibidores
+        ):
+            omitidos.append(form_id)
+            continue
+
+        db.query(FormApproval).filter(
+            FormApproval.form_id == form_id,
+            FormApproval.participant_role == "approver",
+        ).delete(synchronize_session=False)
+        for a in aprobadores:
+            db.add(FormApproval(
+                form_id=form_id,
+                user_id=a.user_id,
+                sequence_number=a.sequence_number,
+                is_mandatory=a.is_mandatory,
+                deadline_days=a.deadline_days,
+                is_active=True,
+                firm_mode=a.firm_mode or "button",
+                firm_source_question_id=a.firm_source_question_id,
+            ))
+        if form.approval_mode != modo:
+            form.approval_mode = modo
+        actualizados.append(form_id)
+    return {"actualizados": actualizados, "omitidos": omitidos}
+
+
+def _propagar_cambio_de_carpeta(db: Session, category_id: int, foto: dict) -> None:
+    resultado = aplicar_cadena_de_carpeta(db, category_id, foto.get("heredan", []))
+    db.commit()
+    logger.info(
+        "Carpeta %s: cadena aplicada a formatos %s; omitidos por recibidores %s; "
+        "con cadena propia (sin tocar) %s",
+        category_id, resultado["actualizados"], resultado["omitidos"], foto.get("propia", []),
+    )
+
+
 def add_category_approver(
     db: Session,
     category_id: int,
@@ -9918,6 +10109,8 @@ def add_category_approver(
     category = db.query(FormCategory).filter(FormCategory.id == category_id).first()
     if not category:
         raise HTTPException(status_code=404, detail="Categoría no encontrada")
+
+    foto = formatos_que_heredan_carpeta(db, category_id)
 
     # Validar que el usuario existe
     user = db.query(User).filter(User.id == data.user_id).first()
@@ -9940,6 +10133,7 @@ def add_category_approver(
             existing.firm_mode = getattr(data, "firm_mode", "button") or "button"
             existing.firm_source_question_id = getattr(data, "firm_source_question_id", None)
             db.commit()
+            _propagar_cambio_de_carpeta(db, category_id, foto)
             db.refresh(existing)
             return existing
         raise HTTPException(status_code=400, detail="Este usuario ya es aprobador de esta categoría")
@@ -9956,6 +10150,7 @@ def add_category_approver(
 
     db.add(approver)
     db.commit()
+    _propagar_cambio_de_carpeta(db, category_id, foto)
     db.refresh(approver)
 
     # Cargar relación user
@@ -9975,6 +10170,8 @@ def update_category_approver(
 
     if not approver:
         raise HTTPException(status_code=404, detail="Aprobador no encontrado")
+
+    foto = formatos_que_heredan_carpeta(db, approver.category_id)
 
     if data.sequence_number is not None:
         approver.sequence_number = data.sequence_number
@@ -9999,6 +10196,7 @@ def update_category_approver(
         )
 
     db.commit()
+    _propagar_cambio_de_carpeta(db, approver.category_id, foto)
     db.refresh(approver)
     return approver
 
@@ -10012,8 +10210,11 @@ def remove_category_approver(db: Session, approval_id: int) -> bool:
     if not approver:
         raise HTTPException(status_code=404, detail="Aprobador no encontrado")
 
+    category_id = approver.category_id
+    foto = formatos_que_heredan_carpeta(db, category_id)
     db.delete(approver)
     db.commit()
+    _propagar_cambio_de_carpeta(db, category_id, foto)
     return True
 
 
@@ -10033,6 +10234,8 @@ def bulk_save_category_approvers(
     category = db.query(FormCategory).filter(FormCategory.id == category_id).first()
     if not category:
         raise HTTPException(status_code=404, detail="Categoría no encontrada")
+
+    foto = formatos_que_heredan_carpeta(db, category_id)
 
     # Actualizar el modo si vino — se persiste junto con los aprobadores.
     if approval_mode is not None and approval_mode != category.approval_mode:
@@ -10070,6 +10273,7 @@ def bulk_save_category_approvers(
         new_approvers.append(approver)
 
     db.commit()
+    _propagar_cambio_de_carpeta(db, category_id, foto)
 
     # Refresh para cargar IDs y relaciones
     for a in new_approvers:

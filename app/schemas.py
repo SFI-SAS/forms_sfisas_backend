@@ -107,6 +107,8 @@ class QuestionBase(BaseModel):
     question_type: str = Field(..., example="multiple_choice")
     required: bool = Field(..., example=True)
     unique_answer: bool = Field(False, example=False)
+    # Consecutivo automático (informe 22-nov, 3.2). Ver app/core/consecutivos.py.
+    sequence_config: Optional[Dict[str, Any]] = None
     root:bool =  Field(..., example=True)
     id_category: Optional[int] = None
 
@@ -117,6 +119,8 @@ class QuestionBaseAll(BaseModel):
     question_type: str = Field(..., example="multiple_choice")
     required: bool = Field(..., example=True)
     unique_answer: bool = Field(False, example=False)
+    # Consecutivo automático (informe 22-nov, 3.2). Ver app/core/consecutivos.py.
+    sequence_config: Optional[Dict[str, Any]] = None
     root:bool =  Field(..., example=True)
     id_category: int | None = None
     
@@ -615,8 +619,13 @@ class QuestionFilterConditionCreate(BaseModel):
     condition_question_id: int = Field(..., description="ID de la pregunta condicional (ej. 'estatus')")
     expected_value: str = Field(..., description="Valor esperado para la condición (ej. 'Activo')")
 
-    operator: Literal['==', '!=', '>', '<', '>=', '<=', 'in', 'not in'] = Field(
-        default='==', description="Operador lógico para la comparación"
+    operator: Literal['==', '!=', '>', '<', '>=', '<=', 'in', 'not in', 'no_citado'] = Field(
+        default='==', description="Operador lógico para la comparación. 'no_citado': solo los valores "
+                                  "que todavía no aparecen en condition_question_id de ref_form_id"
+    )
+    ref_form_id: Optional[int] = Field(
+        default=None,
+        description="Solo con operator='no_citado': formato donde se busca si el valor ya fue citado",
     )
     use_latest_only: bool = Field(
         default=False,
@@ -810,6 +819,8 @@ class QuestionWithCategory(BaseModel):
     related_question: Optional[dict] = None  # ← CAMBIAR A dict, no a objeto
     forms: List[FormBasicInfo] = []
     id_form: Optional[int] = None
+    # Consecutivo automático (informe 22-nov, 3.2); la pantalla de campos lo edita.
+    sequence_config: Optional[Dict[str, Any]] = None
     class Config:
         from_attributes = True
 
@@ -1391,6 +1402,11 @@ class RelationQuestionRuleCreate(BaseModel):
     date_notification: Optional[datetime] = None
     time_alert: Optional[str] = None
     enabled: Optional[bool] = True
+    # A quién le queda el compromiso (informe 22-nov, 3.1). Sin nada = a quien
+    # diligenció. `assigned_to_ref` es el valor de un campo del registro que
+    # identifica a la persona ("Nombre (correo)", correo, documento o id).
+    assigned_to: Optional[int] = None
+    assigned_to_ref: Optional[str] = None
 
 class RelationQuestionRuleResponse(BaseModel):
     id: int
@@ -1552,6 +1568,8 @@ class QuestionUpdatePayload(BaseModel):
     question_text: Optional[str] = None
     description: Optional[str] = None
     question_type: Optional[str] = None
+    # Consecutivo automático: {} o null lo quita (solo si se manda la clave).
+    sequence_config: Optional[Dict[str, Any]] = None
     id_category: Optional[int] = None
     id_form: Optional[int] = None
 

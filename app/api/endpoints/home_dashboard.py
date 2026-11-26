@@ -17,6 +17,9 @@ import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import List, Optional
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, joinedload
@@ -305,7 +308,7 @@ def get_user_pending_forms(
         .filter(
             Response.user_id == current_user.id,
             Response.form_id.in_(form_ids),
-            Response.status.in_([ResponseStatus.submitted, ResponseStatus.approved]),
+            Response.status == ResponseStatus.submitted,
         )
         .order_by(Response.submitted_at.desc())
         .all()
@@ -423,7 +426,7 @@ def get_user_upcoming_events(
         .filter(
             Response.user_id == current_user.id,
             Response.form_id.in_(form_ids),
-            Response.status.in_([ResponseStatus.submitted, ResponseStatus.approved]),
+            Response.status == ResponseStatus.submitted,
         )
         .all()
     )
@@ -528,7 +531,9 @@ def get_user_date_alerts(
             func.date(RelationQuestionRule.date_notification) >= start_date,
             func.date(RelationQuestionRule.date_notification) <= end_date,
             or_(
-                Response.user_id == current_user.id,
+                # Asignado a otra persona: le sale a ella (informe 22-nov, 3.1).
+                RelationQuestionRule.assigned_to == current_user.id,
+                and_(RelationQuestionRule.assigned_to.is_(None), Response.user_id == current_user.id),
                 func.lower(func.trim(RelationQuestionRule.notification_email)) == mi_correo,
             ),
         )
@@ -786,3 +791,233 @@ def list_pending_bitacora_events_for_me(
         }
         for ev in rows
     ]
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Compromisos (informe 22-nov, 3.1)
+# ────────────────────────────────────────────────────────────────────────────
+# La fecha de un registro (la entrega de un pedido, el vencimiento de una
+# póliza) llegaba al Calendario como «fecha con correo», pero no a la lista de
+# trabajo. Un compromiso es esa misma regla de `relation_question_rule`, vista
+# como tarea: tiene a quién le queda (`assigned_to`, o quien diligenció si es
+# NULL) y se marca cumplida (`done_at`). Que el correo ya haya salido
+# (`enabled=False`) NO la cierra: el aviso salió, la tarea sigue pendiente.
+
+def _hoy_bogota() -> date:
+    return datetime.now(ZoneInfo("America/Bogota")).date()
+
+
+def _urgencia(fecha: date, hoy: date) -> str:
+    if fecha < hoy:
+        return "vencido"
+    if fecha == hoy:
+        return "hoy"
+    if (fecha - hoy).days <= 7:
+        return "7_dias"
+    return "despues"
+
+
+def _es_admin_o_creador(user: User) -> bool:
+    try:
+        return user.user_type.name in (UserType.admin.name, UserType.creator.name)
+    except Exception:
+        return False
+
+
+def _le_toca(rule: RelationQuestionRule, user: User) -> bool:
+    """¿El compromiso es de este usuario? (el mismo criterio del listado)."""
+    if rule.assigned_to is not None:
+        if rule.assigned_to == user.id:
+            return True
+    elif rule.related_response is not None and rule.related_response.user_id == user.id:
+        return True
+    correo = (rule.notification_email or "").strip().lower()
+    return bool(correo) and correo == (user.email or "").strip().lower()
+
+
+def _compromiso_o_404(db: Session, rule_id: int) -> RelationQuestionRule:
+    rule = (
+        db.query(RelationQuestionRule)
+        .options(joinedload(RelationQuestionRule.related_response))
+        .filter(RelationQuestionRule.id == rule_id,
+                RelationQuestionRule.id_response.isnot(None),
+                RelationQuestionRule.date_notification.isnot(None))
+        .first()
+    )
+    if not rule:
+        raise HTTPException(status_code=404, detail="Compromiso no encontrado")
+    return rule
+
+
+def _serializar_compromiso(rule: RelationQuestionRule, hoy: date, usuarios: dict, user: User) -> dict:
+    fecha = _to_date(rule.date_notification)
+    form = rule.related_form
+    resp = rule.related_response
+    quien_diligencio = resp.user if resp is not None else None
+    asignado = usuarios.get(rule.assigned_to) if rule.assigned_to else quien_diligencio
+    hecho_por = usuarios.get(rule.done_by) if rule.done_by else None
+    return {
+        "rule_id": rule.id,
+        "form_id": rule.id_form,
+        "form_title": form.title if form else "Formato",
+        "question_text": rule.question.question_text if rule.question else "",
+        "response_id": rule.id_response,
+        "date": fecha.isoformat() if fecha else None,
+        "days_left": (fecha - hoy).days if fecha else None,
+        "urgency": _urgencia(fecha, hoy) if fecha else "despues",
+        "days_before": _dias_de_alerta(rule.time_alert),
+        "notified": not bool(rule.enabled),
+        "done": rule.done_at is not None,
+        "done_at": rule.done_at.isoformat() if rule.done_at else None,
+        "done_by": {"id": hecho_por.id, "name": hecho_por.name} if hecho_por else None,
+        "assigned_to": {"id": asignado.id, "name": asignado.name} if asignado else None,
+        "assigned_explicitly": rule.assigned_to is not None,
+        "filled_by": {"id": quien_diligencio.id, "name": quien_diligencio.name} if quien_diligencio else None,
+        "recipient_email": (rule.notification_email or "").strip() or None,
+        # Reasignar: quien diligenció, a quien le quedó, o admin/creator.
+        "can_assign": bool(
+            _es_admin_o_creador(user)
+            or (resp is not None and resp.user_id == user.id)
+            or rule.assigned_to == user.id
+        ),
+    }
+
+
+@router.get("/commitments")
+def get_user_commitments(
+    estado: str = Query("pendientes", pattern="^(pendientes|cumplidos|todos)$"),
+    dias: int = Query(30, ge=0, le=366, description="Hasta cuántos días hacia adelante (los vencidos salen siempre)"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Fechas de registros que le tocan al usuario como tarea: las que él
+    diligenció (si no se asignaron a otro), las asignadas a él y las que llevan
+    su correo como destinatario.
+
+    - `pendientes`: sin cumplir, vencidos (cualquier fecha) y hasta `dias` adelante.
+    - `cumplidos`: marcados cumplidos en los últimos 30 días.
+    - `todos`: los dos.
+
+    `urgency`: vencido | hoy | 7_dias | despues. Ordenado por fecha.
+    """
+    hoy = _hoy_bogota()
+    mi_correo = (current_user.email or "").strip().lower()
+
+    q = (
+        db.query(RelationQuestionRule)
+        .join(Response, RelationQuestionRule.id_response == Response.id)
+        .filter(
+            RelationQuestionRule.date_notification.isnot(None),
+            Response.status != ResponseStatus.draft,
+            or_(
+                RelationQuestionRule.assigned_to == current_user.id,
+                and_(RelationQuestionRule.assigned_to.is_(None), Response.user_id == current_user.id),
+                func.lower(func.trim(RelationQuestionRule.notification_email)) == mi_correo,
+            ),
+        )
+        .options(
+            joinedload(RelationQuestionRule.question),
+            joinedload(RelationQuestionRule.related_form),
+            joinedload(RelationQuestionRule.related_response).joinedload(Response.user),
+        )
+    )
+    limite = hoy + timedelta(days=dias)
+    if estado == "pendientes":
+        q = q.filter(
+            RelationQuestionRule.done_at.is_(None),
+            func.date(RelationQuestionRule.date_notification) <= limite,
+        )
+    elif estado == "cumplidos":
+        q = q.filter(
+            RelationQuestionRule.done_at.isnot(None),
+            RelationQuestionRule.done_at >= datetime.now(ZoneInfo("America/Bogota")) - timedelta(days=30),
+        )
+    else:
+        q = q.filter(or_(
+            RelationQuestionRule.done_at.isnot(None),
+            func.date(RelationQuestionRule.date_notification) <= limite,
+        ))
+    reglas = q.all()
+
+    ids_usuario = {r.assigned_to for r in reglas if r.assigned_to} | {r.done_by for r in reglas if r.done_by}
+    usuarios = {u.id: u for u in db.query(User).filter(User.id.in_(ids_usuario)).all()} if ids_usuario else {}
+
+    salida = [_serializar_compromiso(r, hoy, usuarios, current_user) for r in reglas]
+    salida.sort(key=lambda c: (c["done"], c["date"] or "9999", c["form_title"].lower()))
+    return salida
+
+
+@router.post("/commitments/{rule_id}/done")
+def mark_commitment_done(
+    rule_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Marca el compromiso como cumplido. Queda quién y cuándo."""
+    rule = _compromiso_o_404(db, rule_id)
+    if not (_le_toca(rule, current_user) or _es_admin_o_creador(current_user)):
+        raise HTTPException(status_code=403, detail="Este compromiso no te corresponde.")
+    if rule.done_at is None:
+        rule.done_at = datetime.now(ZoneInfo("America/Bogota"))
+        rule.done_by = current_user.id
+        db.commit()
+        logger.info("Compromiso %s marcado cumplido por usuario %s", rule_id, current_user.id)
+    return {"rule_id": rule.id, "done": True, "done_at": rule.done_at.isoformat()}
+
+
+@router.delete("/commitments/{rule_id}/done")
+def reopen_commitment(
+    rule_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Deshace «cumplido» (por si se marcó por error)."""
+    rule = _compromiso_o_404(db, rule_id)
+    if not (_le_toca(rule, current_user) or _es_admin_o_creador(current_user)):
+        raise HTTPException(status_code=403, detail="Este compromiso no te corresponde.")
+    if rule.done_at is not None:
+        logger.info("Compromiso %s reabierto por usuario %s (lo había cerrado %s el %s)",
+                    rule_id, current_user.id, rule.done_by, rule.done_at)
+        rule.done_at = None
+        rule.done_by = None
+        db.commit()
+    return {"rule_id": rule.id, "done": False}
+
+
+class CommitmentAssign(BaseModel):
+    user_id: Optional[int] = None   # None = vuelve a quien diligenció
+
+
+@router.put("/commitments/{rule_id}/assign")
+def assign_commitment(
+    rule_id: int,
+    payload: CommitmentAssign,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pasa el compromiso a otra persona (p. ej. producción, que no diligencia
+    el pedido pero es quien debe verlo). Pueden hacerlo quien diligenció, a
+    quien le quedó, o un admin/creator. El aviso por correo también le llega
+    a la persona asignada."""
+    rule = _compromiso_o_404(db, rule_id)
+    resp = rule.related_response
+    puede = (
+        _es_admin_o_creador(current_user)
+        or (resp is not None and resp.user_id == current_user.id)
+        or rule.assigned_to == current_user.id
+    )
+    if not puede:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo quien diligenció, a quien le quedó o un administrador pueden reasignarlo.",
+        )
+    nuevo = None
+    if payload.user_id is not None:
+        nuevo = db.query(User).filter(User.id == payload.user_id).first()
+        if not nuevo:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    # Asignárselo a quien diligenció es lo mismo que no asignarlo.
+    rule.assigned_to = None if (nuevo is None or (resp is not None and nuevo.id == resp.user_id)) else nuevo.id
+    db.commit()
+    logger.info("Compromiso %s asignado a %s por usuario %s", rule_id, rule.assigned_to, current_user.id)
+    return {"rule_id": rule.id, "assigned_to": {"id": nuevo.id, "name": nuevo.name} if nuevo else None}

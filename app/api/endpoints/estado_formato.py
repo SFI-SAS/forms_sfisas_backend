@@ -42,7 +42,8 @@ def estado_formato(form_id: int, db: Session = Depends(get_db),
     for c in db.query(QuestionFilterCondition).filter(QuestionFilterCondition.form_id == form_id):
         filtros.setdefault(c.filtered_question_id, []).append({
             "fuente": c.source_question_id, "condicion": c.condition_question_id,
-            "operador": c.operator, "valor": c.expected_value, "solo_ultimo": c.use_latest_only})
+            "operador": c.operator, "valor": c.expected_value, "solo_ultimo": c.use_latest_only,
+            "formato_que_cita": c.ref_form_id})
 
     campos = []
     for qid in qids:

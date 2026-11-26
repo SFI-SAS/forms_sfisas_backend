@@ -984,7 +984,12 @@ async def update_user_type(
     return {"message": f"User type for {num_document} updated successfully", "user_type": user.user_type}
 
 
-@router.post("/email-config/", response_model=EmailConfigCreate)
+# email_config: SOLO destinatarios del correo diario consolidado de aprobaciones
+# vencidas (crud.enviar_correo_aprobaciones_vencidas_consolidado). No reciben los
+# registros de los formatos; eso lo hacen la configuración de cierre del formato y
+# el campo «Correo destinatario». El nombre anterior («correos de notificación»)
+# hacía creer lo contrario (informe 22-nov, 4.6).
+@router.post("/email-config/", response_model=EmailConfigCreate, summary="Agregar destinatario — avisos de aprobaciones vencidas")
 def create_email(email_config: EmailConfigCreate, db: Session = Depends(get_db),current_user: models.User = Depends(get_current_user)):
     """
     Crea una nueva configuración de correo electrónico.
@@ -1028,7 +1033,7 @@ def create_email(email_config: EmailConfigCreate, db: Session = Depends(get_db),
     
     
 
-@router.get("/email-config/", response_model=List[EmailConfigResponse])
+@router.get("/email-config/", response_model=List[EmailConfigResponse], summary="Listar destinatarios — avisos de aprobaciones vencidas")
 def get_email_configs(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -1062,7 +1067,7 @@ def get_email_configs(
         raise HTTPException(status_code=500, detail="No se pudo procesar la solicitud")
     
     
-@router.put("/email-config/{id}")
+@router.put("/email-config/{id}", summary="Editar destinatario — avisos de aprobaciones vencidas")
 def update_email_config(id: int, email_update: EmailConfigUpdate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Actualiza la dirección de correo electrónico de una configuración existente.
@@ -1117,7 +1122,7 @@ def update_email_config(id: int, email_update: EmailConfigUpdate, db: Session = 
     return {"message": "Correo actualizado correctamente", "data": email_config}
 
 
-@router.put("/email-config/{id}/status")
+@router.put("/email-config/{id}/status", summary="Activar o desactivar destinatario — avisos de aprobaciones vencidas")
 def update_email_config_status(id: int, status_update: EmailStatusUpdate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     """
     Actualiza el estado (`is_active`) de una configuración de correo electrónico.
