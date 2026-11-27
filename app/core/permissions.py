@@ -21,7 +21,6 @@ from app.models import (
     ConsultantAssignment,
     ConsultantScope,
     Form,
-    FormModerators,
     Response,
     ResponseApproval,
     User,
@@ -36,8 +35,12 @@ def can_user_manage_form(user: User, form_id: int, db: Session) -> bool:
       - admin / creator → siempre (rol de gestión, igual que los endpoints
         protegidos con require_roles([admin, creator]))
       - dueño del formato (Form.user_id) → sí
-      - moderador asignado (FormModerators) → sí
       - cualquier otro (incluido rol `user`) → no
+
+    OJO: los FormModerators NO cuentan. Pese al nombre, form_moderators guarda a
+    los usuarios ASIGNADOS PARA DILIGENCIAR el formato; contarlos aquí les dejaba
+    cambiar el diseño, los datos básicos y bajar las respuestas de todos
+    (auditoría 18-nov, A1).
 
     Centraliza el control de acceso a nivel de formato para no reimplementar la
     regla en cada endpoint (IDOR).
@@ -52,19 +55,7 @@ def can_user_manage_form(user: User, form_id: int, db: Session) -> bool:
     if form is None:
         return False
 
-    if form.user_id == user.id:
-        return True
-
-    is_moderator = (
-        db.query(FormModerators.id)
-        .filter(
-            FormModerators.form_id == form_id,
-            FormModerators.user_id == user.id,
-        )
-        .first()
-        is not None
-    )
-    return is_moderator
+    return form.user_id == user.id
 
 
 def _consultant_visibility_conditions(consultant_id: int, db: Session) -> List:

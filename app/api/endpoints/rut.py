@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import FormRutConfig, RutSubmission, User
 from app.core.security import get_current_user
+from app.core.permissions import can_user_manage_form
 from app.core.uploads import (
     MAX_UPLOAD_SIZE, RUT_MIMES, UPLOAD_HEAD, detect_upload_type, save_upload_limited,
 )
@@ -58,6 +59,15 @@ class RutSubmissionOut(BaseModel):
 
 
 # ── 1. Configuracion de correo RUT ──────────────────────────
+# Auditoría 18-nov A5: antes cualquier usuario podía poner su correo aquí y
+# recibir los RUT que suben los demás. Solo quien gestiona el formato
+# (admin, creator o dueño) ve o cambia este correo.
+
+
+def _exigir_gestion(current_user: User, form_id: int, db: Session) -> None:
+    if not can_user_manage_form(current_user, form_id, db):
+        raise HTTPException(status_code=403, detail="No tienes permiso para configurar el RUT de este formato")
+
 
 @router.get("/config/{form_id}", response_model=RutConfigOut | None)
 def get_rut_config(
@@ -65,6 +75,7 @@ def get_rut_config(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _exigir_gestion(current_user, form_id, db)
     config = db.query(FormRutConfig).filter(FormRutConfig.form_id == form_id).first()
     if not config:
         return None
@@ -78,6 +89,7 @@ def upsert_rut_config(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _exigir_gestion(current_user, form_id, db)
     config = db.query(FormRutConfig).filter(FormRutConfig.form_id == form_id).first()
     if config:
         config.email = body.email
@@ -95,6 +107,7 @@ def delete_rut_config(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    _exigir_gestion(current_user, form_id, db)
     config = db.query(FormRutConfig).filter(FormRutConfig.form_id == form_id).first()
     if config:
         db.delete(config)

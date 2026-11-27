@@ -388,7 +388,7 @@ def update_approver(
     approval_id: int,
     payload: CategoryApprovalUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """Actualiza un aprobador (secuencia, obligatoriedad, plazo)."""
     return update_category_approver(db, approval_id, payload)
@@ -398,7 +398,7 @@ def update_approver(
 def delete_approver(
     approval_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """Elimina un aprobador de una categoría."""
     remove_category_approver(db, approval_id)
@@ -449,7 +449,7 @@ def add_approver_to_category(
     category_id: int,
     payload: CategoryApprovalCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """Agrega un aprobador a una categoría."""
     return add_category_approver(db, category_id, payload)
@@ -460,7 +460,7 @@ def bulk_save_approvers(
     category_id: int,
     payload: CategoryApprovalBulkSave,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """Guarda toda la lista de aprobadores de una categoría (reemplaza existentes)."""
     return bulk_save_category_approvers(
@@ -2048,7 +2048,7 @@ def can_edit_answers(
 async def update_form_questions(
     form_id: int,
     request: QuestionIdsRequest,  # { "question_ids": [1, 2, 3] }
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
     db: Session = Depends(get_db)
 ):
     """
@@ -2921,7 +2921,7 @@ def download_questions_answers_excel(
     """
     # SECURITY (IDOR H): exporta TODAS las respuestas del formato. Antes solo
     # exigía autenticación → cualquiera exportaba datos ajenos. Ahora se exige
-    # gestión del formato (admin/creator/dueño/moderador).
+    # gestión del formato (admin/creator/dueño).
     from app.core.permissions import can_user_manage_form
     if not can_user_manage_form(current_user, form_id, db):
         raise HTTPException(
@@ -3703,7 +3703,7 @@ def get_form_details(form_id: int, db: Session = Depends(get_db), current_user: 
     
     # SECURITY (IDOR H): devuelve respuestas completas de TODOS los usuarios del
     # formato (nombre, email, num_document, historial). Antes solo autenticaba.
-    # Ahora se exige gestión del formato (admin/creator/dueño/moderador).
+    # Ahora se exige gestión del formato (admin/creator/dueño).
     from app.core.permissions import can_user_manage_form
     if not can_user_manage_form(current_user, form_id, db):
         raise HTTPException(
@@ -3768,7 +3768,7 @@ def update_form_design(
     """
     # SECURITY (IDOR H): antes solo exigía autenticación (`current_user is None`
     # es código muerto) → cualquiera podía sobrescribir el diseño de cualquier
-    # formato. Ahora se exige gestión del formato (admin/creator/dueño/moderador).
+    # formato. Ahora se exige gestión del formato (admin/creator/dueño).
     from app.core.permissions import can_user_manage_form
     if not can_user_manage_form(current_user, form_id, db):
         raise HTTPException(
@@ -4385,7 +4385,7 @@ def update_form_category(
     form_id: int,
     category_data: UpdateFormCategory,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
 
     form = db.query(Form).filter(Form.id == form_id).first()
@@ -4426,7 +4426,7 @@ def update_form_category(
 def create_category_endpoint(
     category: FormCategoryCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     return create_form_category(db, category)
 
@@ -4523,7 +4523,7 @@ def update_category_endpoint(
     category_id: int,
     category_update: FormCategoryUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     return update_form_category_1(db, category_id, category_update)
 
@@ -4554,7 +4554,7 @@ def move_category_endpoint(
     category_id: int,
     move_data: FormCategoryMove,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     return move_category(db, category_id, move_data)
 
@@ -4564,7 +4564,7 @@ def delete_category_endpoint(
     category_id: int,
     force: bool = Query(False, description="Eliminar incluyendo subcategorías"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     return delete_form_category(db, category_id, force)
 
@@ -4971,7 +4971,7 @@ def update_form_basic_info(
     """
     # SECURITY (IDOR H): el docstring decía "Solo el propietario" pero el código
     # nunca lo comprobaba (`current_user is None` es código muerto). Ahora se
-    # exige gestión del formato (admin/creator/dueño/moderador).
+    # exige gestión del formato (admin/creator/dueño).
     from app.core.permissions import can_user_manage_form
     if not can_user_manage_form(current_user, form_id, db):
         raise HTTPException(
@@ -6943,6 +6943,38 @@ def send_answers_by_email(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    # ── Auditoría 18-nov A3: el correo queda atado al registro guardado ─────
+    # Antes destino, título y contenido venían tal cual del cliente y entraban
+    # al HTML sin escapar (phishing desde el SMTP de la empresa). Ahora:
+    #   - el registro debe ser del usuario (o admin/creator);
+    #   - cada destinatario tiene que estar en las respuestas guardadas;
+    #   - el título sale de la BD y las respuestas se escapan;
+    #   - solo se enlazan archivos que pertenecen a ese registro.
+    from app.core.correos_seguros import (
+        respuesta_del_usuario, datos_guardados, normalizar_correos,
+        correos_fuera_del_registro, escapar,
+    )
+    from app.schemas import EmailAnswerItem
+    registro = respuesta_del_usuario(db, payload.response_id, current_user)
+    texto_guardado, archivos_guardados = datos_guardados(db, registro.id)
+    destinatarios = normalizar_correos(payload.email_to, maximo=20)
+    ajenos = correos_fuera_del_registro(destinatarios, texto_guardado)
+    if ajenos:
+        raise HTTPException(
+            status_code=422,
+            detail="Estos correos no están en las respuestas del registro: " + ", ".join(ajenos),
+        )
+    formato = db.query(Form.title).filter(Form.id == registro.form_id).first()
+    titulo_formato = formato.title if formato else payload.form_title
+    respuestas_limpias = [
+        EmailAnswerItem(
+            question_text=escapar(a.question_text),
+            answer_text=escapar(a.answer_text) if a.answer_text else None,
+            file_path=escapar(a.file_path) if a.file_path in archivos_guardados else None,
+        )
+        for a in payload.answers
+    ]
+
     # ── Asunto y mensaje del correo de cierre ──────────────────────────────
     # Solo si el campo lo pidió Y el formato tiene esa configuración. Se lee de
     # la BD, no del cliente. Si no hay config, el correo sale como siempre.
@@ -6963,10 +6995,10 @@ def send_answers_by_email(
                 codigo_cierre = config.email_subject_code
 
     ok = send_response_answers_email(
-        to_emails=payload.email_to,
-        form_title=payload.form_title,
-        response_id=payload.response_id,
-        answers=payload.answers,
+        to_emails=destinatarios,
+        form_title=titulo_formato,
+        response_id=registro.id,
+        answers=respuestas_limpias,
         custom_subject=asunto_cierre,
         custom_body=mensaje_cierre,
         subject_code=codigo_cierre,
@@ -6980,7 +7012,7 @@ def send_answers_by_email(
 
     return {
         "status": "ok",
-        "sent_to": payload.email_to
+        "sent_to": destinatarios
     }
 
 

@@ -813,7 +813,29 @@ async def send_file_to_emails(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Archivo no proporcionado.")
 
-    result = prepare_and_send_file_to_emails(file, emails,name_form, current_user.id,db )
+    # Auditoría 18-nov A3: antes mandaba cualquier adjunto a cualquier lista de
+    # correos, con el nombre del formato sin escapar dentro del HTML. La web
+    # solo lo usa para compartir el PDF de una respuesta («Mis respuestas»), así
+    # que se acepta solo PDF de hasta 25 MB, máximo 10 destinatarios, y el
+    # nombre del formato y del archivo van sin caracteres de marcado.
+    import os as _os
+    from app.core.correos_seguros import normalizar_correos, sin_marcado
+    destinatarios = normalizar_correos(emails, maximo=10)
+    file.file.seek(0, _os.SEEK_END)
+    tamano = file.file.tell()
+    file.file.seek(0)
+    if tamano > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="El archivo no debe pasar de 25 MB")
+    if file.file.read(5) != b"%PDF-":
+        raise HTTPException(status_code=415, detail="Solo se pueden enviar archivos PDF")
+    file.file.seek(0)
+    nombre = sin_marcado(_os.path.basename(file.filename.replace("\\", "/")), 150) or "archivo"
+    if not nombre.lower().endswith(".pdf"):
+        nombre += ".pdf"
+    file.filename = nombre
+    name_form = sin_marcado(name_form)
+
+    result = prepare_and_send_file_to_emails(file, destinatarios, name_form, current_user.id, db)
 
     # Auditoría 20-nov #12: antes respondía 200 aunque el correo no saliera, y
     # quien no leía `failed` decía "enviado". Ahora:

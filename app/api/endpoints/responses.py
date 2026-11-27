@@ -1011,7 +1011,7 @@ def generate_serial(
 def create_question_filter_condition(
     condition_data: QuestionFilterConditionCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """
     Crea una nueva condición de filtrado para una pregunta en un formulario.
@@ -1098,7 +1098,10 @@ def create_question_filter_condition(
 
 
 @router.get("/forms/by_question/{question_id}")
-def get_forms_questions_answers_by_question(question_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def get_forms_questions_answers_by_question(question_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))):
+    # Auditoría 18-nov A4: devolvía todas las respuestas de todos los formatos
+    # que usan el campo a cualquiera con sesión. Solo lo usan el diseñador
+    # (CreateQuestion, FormatBuilder): admin/creator.
     """
     Retorna todos los formularios que contienen la pregunta especificada, incluyendo
     sus preguntas asociadas y respuestas únicas.
@@ -2571,7 +2574,7 @@ def crear_operacion_matematica(
     form_id: int,
     data: RelationOperationMathCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """
     Crea una nueva relación de operación matemática para un formulario.
@@ -2925,7 +2928,7 @@ def editar_operacion_matematica(
     operation_id: int,
     body: UpdateMathOperationRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """
     Actualiza la fórmula de una operación matemática existente.

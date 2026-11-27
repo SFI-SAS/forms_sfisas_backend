@@ -281,7 +281,7 @@ def update_question_endpoint(
     question_id: int,
     question: QuestionUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     """
     Actualiza una pregunta existente en el sistema.
@@ -828,7 +828,7 @@ def fetch_filtered_questions(db: Session = Depends(get_db), current_user: User =
 def create_question_table_relation(
     relation_data: QuestionTableRelationCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
 ):
     """
     Crea una relación entre una pregunta y una tabla externa.
@@ -899,7 +899,7 @@ def update_question_table_relation(
     question_id: int,
     relation_data: QuestionTableRelationUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
 ):
     """
     RE-APUNTA la lista de una pregunta a otro origen (o la crea si no tenía).
@@ -947,7 +947,7 @@ def update_question_table_relation(
 def delete_question_table_relation(
     question_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator])),
 ):
     """
     Quita la relación de una pregunta: el campo deja de listar y vuelve a ser normal.
@@ -1098,6 +1098,12 @@ def get_related_answers(
         - `correlations`: mapeo de correlaciones entre respuestas
     """
     
+    # Auditoría 18-nov A4: solo quien tiene relación con un formato que usa
+    # este campo (lo llena, lo aprueba, lo consulta...) ve sus respuestas.
+    from app.core.acceso_campos import puede_leer_campo_relacionado
+    if not puede_leer_campo_relacionado(current_user, question_id, db):
+        raise HTTPException(status_code=403, detail="No tienes acceso a las respuestas de este campo")
+
     ids_necesarios = None
     if needed:
         ids_necesarios = []
@@ -1212,7 +1218,7 @@ def get_location_relations_by_form_id(
 def create_question_category(
     category: QuestionCategoryCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
 
     existing = db.query(QuestionCategory).filter(QuestionCategory.name == category.name).first()
@@ -1239,7 +1245,7 @@ def get_all_categories(
 
 
 @router.delete("/categories/{category_id}", status_code=204)
-def delete_category(category_id: int, db: Session = Depends(get_db),current_user: User = Depends(get_current_user)):
+def delete_category(category_id: int, db: Session = Depends(get_db),current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))):
     category = db.query(QuestionCategory).filter(QuestionCategory.id == category_id).first()
     
     if not category:
@@ -1317,7 +1323,7 @@ def get_all_categories_including_subcategories(
 def update_question_category(
     question_id: int,
     category_data: UpdateQuestionCategory,
-    db: Session = Depends(get_db),current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
     question = db.query(Question).filter(Question.id == question_id).first()
     if not question:
@@ -1698,12 +1704,14 @@ def create_bulk_email_notification_rules(
     # no procesa la regla (informe 22-nov, 4.2).
     if payload.id_response is None:
         raise HTTPException(422, "El recordatorio necesita el registro (id_response).")
-    if payload.id_response:
-        response_exists = db.query(Response.id).filter(
-            Response.id == payload.id_response
-        ).first()
-        if not response_exists:
-            raise HTTPException(404, "La response no existe")
+    # Auditoría 18-nov A3: el registro debe ser del usuario (o admin/creator)
+    # y de este formato, y cada correo tiene que estar en sus respuestas
+    # guardadas. Antes se podían programar recordatorios a cualquier correo.
+    from app.core.correos_seguros import respuesta_del_usuario, datos_guardados
+    registro = respuesta_del_usuario(db, payload.id_response, current_user)
+    if registro.form_id != payload.id_form:
+        raise HTTPException(422, "El registro no pertenece a este formato")
+    texto_guardado, _ = datos_guardados(db, registro.id)
 
     if not payload.rules:
         return {
@@ -1738,6 +1746,13 @@ def create_bulk_email_notification_rules(
             skipped.append({
                 "id_question": rule_in.id_question,
                 "reason": "Email inválido"
+            })
+            continue
+
+        if email_clean.lower() not in texto_guardado:
+            skipped.append({
+                "id_question": rule_in.id_question,
+                "reason": "El correo no está en las respuestas del registro"
             })
             continue
 
@@ -2217,7 +2232,7 @@ def update_question_endpoint(
     question_id: int,
     payload: QuestionUpdatePayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))
 ):
 
     # 1. Verificar que la pregunta existe
