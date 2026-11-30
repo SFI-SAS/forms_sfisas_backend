@@ -6258,6 +6258,150 @@ def _collect_movimiento_result(db: Session, movimiento):
     return result
 
 
+# ── Columnas extra de la tabla final: semáforo y observaciones ────────────
+#
+# La configuración (qué columnas se ven, fila completa o recuadro, al inicio o
+# al final) vive en `forms_movimientos.row_marks_config`; el color y la
+# observación de cada fila, en `forms_movimiento_row_marks`. Ambas cosas las
+# puede cambiar cualquiera que pueda VER la vista conjunta.
+
+_ROW_COLORS = ("rojo", "amarillo", "verde")
+
+
+def _normalize_row_marks_config(raw) -> dict:
+    cfg = raw
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except (ValueError, TypeError):
+            cfg = None
+    if not isinstance(cfg, dict):
+        cfg = {}
+    color = cfg.get("color") if isinstance(cfg.get("color"), dict) else {}
+    obs = cfg.get("obs") if isinstance(cfg.get("obs"), dict) else {}
+    return {
+        "color": {
+            "enabled": bool(color.get("enabled")),
+            "mode": "box" if color.get("mode") == "box" else "row",
+            "position": "end" if color.get("position") == "end" else "start",
+        },
+        "obs": {
+            "enabled": bool(obs.get("enabled")),
+            "position": "start" if obs.get("position") == "start" else "end",
+        },
+    }
+
+
+def _row_marks_of(db: Session, movimiento_id: int) -> dict:
+    """{response_id: {"color", "observacion"}} de toda la vista. Son pocas
+    filas (solo las que alguien marcó), así que se traen todas de una vez."""
+    from app.models import FormMovimientoRowMark
+    marks = db.query(FormMovimientoRowMark).filter(
+        FormMovimientoRowMark.movimiento_id == movimiento_id
+    ).all()
+    return {m.response_id: {"color": m.color, "observacion": m.observacion} for m in marks}
+
+
+def _attach_row_marks(db: Session, movimiento, payload: dict) -> dict:
+    payload["row_config"] = _normalize_row_marks_config(movimiento.row_marks_config)
+    rows = payload.get("rows") or []
+    if rows:
+        marks = _row_marks_of(db, movimiento.id)
+        for r in rows:
+            r["row_mark"] = marks.get(r.get("response_id"))
+    return payload
+
+
+def _get_visible_movimiento(db: Session, movement_id: int, user: User):
+    mov = db.query(FormMovimientos).filter(
+        FormMovimientos.id == movement_id,
+        FormMovimientos.is_enabled == True
+    ).first()
+    if not mov:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Movimiento no encontrado")
+    if not _user_can_view_movimiento(user, mov):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tienes permiso para ver este movimiento")
+    return mov
+
+
+class RowMarksConfigIn(_BaseModel):
+    color: Optional[dict] = None
+    obs: Optional[dict] = None
+
+
+class RowMarkIn(_BaseModel):
+    color: Optional[str] = None
+    observacion: Optional[str] = None
+
+
+@router.put("/movimientos/{movement_id}/row-config", status_code=status.HTTP_200_OK)
+def update_movimiento_row_config(
+    movement_id: int,
+    body: RowMarksConfigIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Activa/configura las columnas de semáforo y observaciones de la vista."""
+    mov = _get_visible_movimiento(db, movement_id, current_user)
+    cfg = _normalize_row_marks_config({"color": body.color or {}, "obs": body.obs or {}})
+    mov.row_marks_config = cfg
+    db.commit()
+    return {"row_config": cfg}
+
+
+@router.put("/movimientos/{movement_id}/row-marks/{response_id}", status_code=status.HTTP_200_OK)
+def upsert_movimiento_row_mark(
+    movement_id: int,
+    response_id: int,
+    body: RowMarkIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Guarda el color y/o la observación de una fila. Solo se tocan los campos
+    que vienen en el cuerpo; color "" o null lo quita."""
+    from app.models import FormMovimientoRowMark
+    mov = _get_visible_movimiento(db, movement_id, current_user)
+
+    # La fila debe ser un envío de uno de los formatos de la vista.
+    resp = db.query(Response.id, Response.form_id).filter(Response.id == response_id).first()
+    if not resp or resp.form_id not in (mov.form_ids or []):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="El registro no pertenece a esta vista conjunta")
+
+    sent = body.model_dump(exclude_unset=True) if hasattr(body, "model_dump") else body.dict(exclude_unset=True)
+    color = sent.get("color", None)
+    if "color" in sent:
+        color = (color or "").strip().lower() or None
+        if color is not None and color not in _ROW_COLORS:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Color no válido (rojo, amarillo o verde)")
+    if "observacion" in sent and sent["observacion"] is not None:
+        sent["observacion"] = sent["observacion"].strip()[:5000] or None
+
+    mark = db.query(FormMovimientoRowMark).filter(
+        FormMovimientoRowMark.movimiento_id == mov.id,
+        FormMovimientoRowMark.response_id == response_id,
+    ).first()
+    if not mark:
+        mark = FormMovimientoRowMark(movimiento_id=mov.id, response_id=response_id)
+        db.add(mark)
+    if "color" in sent:
+        mark.color = color
+    if "observacion" in sent:
+        mark.observacion = sent["observacion"]
+    mark.updated_by = current_user.id
+
+    if mark.color is None and not mark.observacion:
+        # Sin nada que guardar: no dejar filas vacías en la tabla.
+        if mark.id is not None:
+            db.delete(mark)
+        else:
+            db.expunge(mark)
+        db.commit()
+        return {"response_id": response_id, "row_mark": None}
+
+    db.commit()
+    return {"response_id": response_id, "row_mark": {"color": mark.color, "observacion": mark.observacion}}
+
+
 @router.get(
     "/movimientos/{movement_id}/answers",
     status_code=status.HTTP_200_OK
@@ -6317,6 +6461,7 @@ def get_answers_by_movement(
                 "aliases": [],
                 "pagination": {"page": 1, "page_size": page_size, "total_rows": 0, "total_pages": 1},
             })
+            _attach_row_marks(db, movimiento, empty)
         return empty
 
     # ── Modo paginado: el consolidado lo calcula la BASE ───────────────────
@@ -6340,12 +6485,12 @@ def get_answers_by_movement(
                 alias=alias, last_only=last_only,
                 column_filters=_parse_column_filters(column_filters),
             ).calcular()
-            return {
+            return _attach_row_marks(db, movimiento, {
                 "movement_id": movimiento.id,
                 "title": movimiento.title,
                 "description": movimiento.description,
                 **consolidado,
-            }
+            })
         except Exception:
             logger.exception(
                 "El consolidado en SQL falló para el movimiento %s; se usa el camino en Python",
@@ -6374,12 +6519,12 @@ def get_answers_by_movement(
         # Las columnas salen en el orden en que se eligieron los campos.
         orden_preguntas=movimiento.question_ids,
     )
-    return {
+    return _attach_row_marks(db, movimiento, {
         "movement_id": movimiento.id,
         "title": movimiento.title,
         "description": movimiento.description,
         **consolidado,
-    }
+    })
 
 @router.get("/movimientos/{movement_id}/export", status_code=status.HTTP_200_OK)
 def export_movimiento_excel(
@@ -6457,13 +6602,50 @@ def export_movimiento_excel(
     ws = wb.active
     ws.title = "Movimiento"
 
-    headers = ["Fecha y hora", "Formato origen"] + [c["label"] for c in columns]
+    # Columnas extra (semáforo / observaciones) según la configuración de la vista.
+    row_cfg = _normalize_row_marks_config(movimiento.row_marks_config)
+    marks = _row_marks_of(db, movimiento.id) if (row_cfg["color"]["enabled"] or row_cfg["obs"]["enabled"]) else {}
+    extra_start, extra_end = [], []
+    if row_cfg["color"]["enabled"]:
+        (extra_start if row_cfg["color"]["position"] == "start" else extra_end).append("color")
+    if row_cfg["obs"]["enabled"]:
+        (extra_start if row_cfg["obs"]["position"] == "start" else extra_end).append("obs")
+    extra_label = {"color": "Semáforo", "obs": "Observaciones"}
+    color_fill = {
+        "rojo": PatternFill("solid", fgColor="FCA5A5"),
+        "amarillo": PatternFill("solid", fgColor="FDE68A"),
+        "verde": PatternFill("solid", fgColor="86EFAC"),
+    }
+
+    def _extra_vals(keys, mark):
+        out = []
+        for k in keys:
+            if k == "color":
+                out.append(((mark or {}).get("color") or "").capitalize())
+            else:
+                out.append((mark or {}).get("observacion") or "")
+        return out
+
+    headers = (
+        [extra_label[k] for k in extra_start]
+        + ["Fecha y hora", "Formato origen"] + [c["label"] for c in columns]
+        + [extra_label[k] for k in extra_end]
+    )
     ws.append(headers)
     header_fill = PatternFill("solid", fgColor="0F8594")
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = header_fill
         cell.alignment = Alignment(vertical="center", horizontal="left")
+
+    # Índice (1-based) de la celda del semáforo; no se busca por el texto del
+    # encabezado porque un campo del formato podría llamarse igual.
+    if "color" in extra_start:
+        color_col_idx = extra_start.index("color") + 1
+    elif "color" in extra_end:
+        color_col_idx = len(extra_start) + 2 + len(columns) + extra_end.index("color") + 1
+    else:
+        color_col_idx = None
 
     for row in rows:
         sa = row.get("submitted_at")
@@ -6480,19 +6662,34 @@ def export_movimiento_excel(
                 vals.append(num if num is not None else ("" if v is None else str(v)))
             else:
                 vals.append("" if v is None else str(v))
-        ws.append([fecha, origen] + vals)
+        mark = marks.get(row.get("response_id"))
+        ws.append(_extra_vals(extra_start, mark) + [fecha, origen] + vals + _extra_vals(extra_end, mark))
+
+        fill = color_fill.get((mark or {}).get("color") or "") if color_col_idx else None
+        if fill is not None:
+            if row_cfg["color"]["mode"] == "row":
+                for cell in ws[ws.max_row]:
+                    cell.fill = fill
+            else:
+                ws.cell(row=ws.max_row, column=color_col_idx).fill = fill
 
     # Fila de totales (solo columnas numéricas)
     if totals:
-        total_row = ["", "TOTAL"]
+        total_row = [""] * len(extra_start) + ["", "TOTAL"]
         for c in columns:
             total_row.append(totals.get(c["key"], "") if c["totalize"] else "")
+        total_row += [""] * len(extra_end)
         ws.append(total_row)
         for cell in ws[ws.max_row]:
             cell.font = Font(bold=True)
 
     # Anchos aproximados de columna
-    widths = [20, 20] + [22 for _ in columns]
+    _w_extra = {"color": 12, "obs": 40}
+    widths = (
+        [_w_extra[k] for k in extra_start]
+        + [20, 20] + [22 for _ in columns]
+        + [_w_extra[k] for k in extra_end]
+    )
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
 

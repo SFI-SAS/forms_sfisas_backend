@@ -923,15 +923,37 @@ class FormMovimientos(Base):
     # Visores autorizados: lista de user_ids que pueden VER este movimiento
     # (además del dueño y de los admins). Estructura: [int, ...]
     allowed_user_ids = Column(AutoJSON, nullable=True, default=list)
+    # Columnas extra de la tabla final (semáforo y observaciones). Se configuran
+    # desde la propia tabla y valen para todos los que ven la vista. Estructura:
+    # {"color": {"enabled", "mode": "row"|"box", "position": "start"|"end"},
+    #  "obs":   {"enabled", "position": "start"|"end"}}
+    row_marks_config = Column(AutoJSON, nullable=True)
     title = Column(String(255), nullable=False)
     description = Column(String(255), nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
     # ✅ USA AutoJSON EN LUGAR DE JSON O TEXT
     id_category = Column(BigInteger, ForeignKey('form_categories.id'), nullable=True)
     is_enabled = Column(Boolean, nullable=False, default=True)
-    
+
     user = relationship('User', back_populates='forms_movimientos')
-    category = relationship("FormCategory", back_populates="forms_movimientos")            
+    category = relationship("FormCategory", back_populates="forms_movimientos")
+
+
+class FormMovimientoRowMark(Base):
+    """Color de semáforo y observación de UNA fila (un envío) dentro de una
+    vista conjunta. Compartido: lo ven todos los visores de la vista."""
+    __tablename__ = 'forms_movimiento_row_marks'
+    __table_args__ = (
+        UniqueConstraint('movimiento_id', 'response_id', name='uq_mov_row_mark'),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    movimiento_id = Column(BigInteger, ForeignKey('forms_movimientos.id', ondelete='CASCADE'), nullable=False)
+    response_id = Column(BigInteger, ForeignKey('responses.id', ondelete='CASCADE'), nullable=False)
+    color = Column(String(10), nullable=True)  # rojo | amarillo | verde
+    observacion = Column(Text, nullable=True)
+    updated_by = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
 class RelationQuestionRule(Base):
     __tablename__ = "relation_question_rule"
