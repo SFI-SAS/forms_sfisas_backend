@@ -2302,6 +2302,14 @@ def update_question_endpoint(
     db.commit()
     db.refresh(question)
     cache_listas.invalidar()
+    # Las preguntas de cada formato se guardan en caché (1 h): sin esto, un
+    # cambio del campo (p. ej. el consecutivo) no se veía al diligenciar.
+    try:
+        from app.crud import invalidate_form_cache
+        for (fid,) in db.query(FormQuestion.form_id).filter(FormQuestion.question_id == question.id).distinct():
+            invalidate_form_cache(fid)
+    except Exception as e:  # la caché no debe impedir guardar
+        logger.warning(f"No se pudo limpiar la caché de formatos de la pregunta {question.id}: {e}")
 
     return {
         "message": "Pregunta actualizada correctamente",

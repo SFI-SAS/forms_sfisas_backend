@@ -21,6 +21,9 @@ Configuración (`sequence_config`):
     with_year     incluye el año: PED-2026-0001
     reset_yearly  vuelve a empezar cada año
     start         primer número (def. 1)
+    show_next     al diligenciar, muestra el número que saldría si se envía
+                  ahora (solo informativo: no se reserva; si otro envía antes,
+                  al enviar se asigna el siguiente libre)
 """
 from datetime import datetime
 from typing import Optional
@@ -57,6 +60,7 @@ def normalizar_config(cfg) -> Optional[dict]:
         "with_year": bool(cfg.get("with_year")),
         "reset_yearly": bool(cfg.get("reset_yearly")),
         "start": inicio,
+        "show_next": bool(cfg.get("show_next")),
     }
 
 
@@ -94,6 +98,19 @@ def siguiente(db: Session, form_id: int, question_id: int, cfg: dict) -> str:
     fila.next_value = numero + 1
     db.flush()
     return formatear(cfg, numero, anio)
+
+
+def proximo(db: Session, form_id: int, question_id: int, cfg: dict) -> str:
+    """El número que saldría si se enviara ahora. Solo lee: no bloquea, no
+    crea la fila del contador ni gasta el número."""
+    anio = datetime.now(_ZONA).year
+    periodo = str(anio) if cfg.get("reset_yearly") else ""
+    valor = (
+        db.query(FormSequence.next_value)
+        .filter_by(form_id=form_id, question_id=question_id, period=periodo)
+        .scalar()
+    )
+    return formatear(cfg, valor if valor is not None else int(cfg.get("start") or 1), anio)
 
 
 def preguntas_consecutivo(db: Session, form_id: int) -> list:

@@ -1708,6 +1708,30 @@ def _apply_design_audience(db, form_id: int, design_response: dict,
     }
     return result
 
+
+@router.get("/{form_id}/consecutivos/proximo")
+def get_consecutivos_proximo(
+    form_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Número que tendría cada campo consecutivo con «mostrar el próximo» si
+    el registro se enviara ahora. Solo informativo: no reserva el número
+    (al enviar se asigna el siguiente libre). Sin caché: cambia con cada envío.
+
+    Devuelve {"proximos": {"<question_id>": "PED-0005", ...}}."""
+    from app.core import consecutivos
+
+    form = db.query(Form).filter(Form.id == form_id).first()
+    ensure_access_to_form(db, current_user, form)
+    proximos = {
+        str(qid): consecutivos.proximo(db, form_id, qid, cfg)
+        for qid, cfg in consecutivos.preguntas_consecutivo(db, form_id)
+        if cfg.get("show_next")
+    }
+    return {"proximos": proximos}
+
+
 @router.get("/{form_id}/questions")
 def get_form_questions(
     form_id: int,
