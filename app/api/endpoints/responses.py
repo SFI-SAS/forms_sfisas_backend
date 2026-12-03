@@ -129,7 +129,16 @@ async def save_response(  # 🆕 Ahora es async
             create_approvals = False
 
     repeated_id = extract_repeated_id(responses)
-    
+
+    # Consecutivos reservados al abrir el formato: {question_id: comprobante}.
+    reservas_consecutivo = {}
+    for r in responses:
+        if getattr(r, "consecutivo_token", None):
+            try:
+                reservas_consecutivo[int(r.question_id)] = r.consecutivo_token
+            except (TypeError, ValueError):
+                pass
+
     # 🆕 Ahora llamamos con await y pasamos current_user y request
     result = await post_create_response(
         db=db,
@@ -140,9 +149,10 @@ async def save_response(  # 🆕 Ahora es async
         mode=mode,
         repeated_id=repeated_id,
         create_approvals=create_approvals,
-        status=response_status
+        status=response_status,
+        reservas_consecutivo=reservas_consecutivo,
     )
-    
+
     return result
 
 def _rechazar_si_es_consecutivo(db: Session, question_id) -> None:
@@ -322,6 +332,21 @@ async def create_answer(
         response = db.query(Response).filter(Response.id == answer.response_id).first()
         if not response:
             raise HTTPException(status_code=404, detail="Response not found")
+
+        # IDOR (auditoría 3-dic, W-A1): solo el dueño de la respuesta (o
+        # admin/creator) le agrega answers. Sin esto, cualquier autenticado
+        # escribía en el registro de otro conociendo el response_id. Mismo
+        # criterio que /create-answers y external_signoff._can_manage_response.
+        # Todos los flujos del web (diligenciar, carga masiva, aprobación
+        # requerida, "Firmar después") escriben sobre una respuesta propia.
+        if not (
+            response.user_id == current_user.id
+            or getattr(current_user.user_type, "name", None) in ("admin", "creator")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No tienes permiso para modificar esta respuesta",
+            )
 
         form = db.query(Form).filter(Form.id == response.form_id).first()
         if not form:
@@ -2099,6 +2124,73 @@ def get_mis_eventos(
         "data": logs
     }
 
+def _exigir_acceso_conversacion(db: Session, evento_id: int, user: User) -> None:
+    """Solo entra a una conversación de bitácora quien participa en ella.
+
+    Auditoría 3-dic, W-A4: ver, responder, finalizar y reabrir aceptaban
+    cualquier `evento_id`, así que cualquier autenticado leía o cerraba
+    conversaciones ajenas. Ahora se exige uno de estos:
+      - admin/creator con `asign_bitacora` (la vista global, igual que
+        GET /bitacora/eventos);
+      - aparecer como autor (`registrado_por`) o participante en ALGÚN evento
+        de la conversación (raíz o respuestas), con el mismo match por token
+        completo "- {num_document}" que la descarga de archivos.
+
+    Si el evento no existe no se corta aquí: cada endpoint ya responde 404.
+    """
+    if (
+        getattr(user.user_type, "value", None) in ("admin", "creator")
+        and bool(getattr(user, "asign_bitacora", False))
+    ):
+        return
+
+    evento = db.query(BitacoraLogsSimple).filter(BitacoraLogsSimple.id == evento_id).first()
+    if not evento:
+        return
+
+    # Raíz de la conversación (con tope por si hubiera un ciclo en los datos).
+    raiz = evento
+    vistos = {raiz.id}
+    while raiz.evento_responde_id and raiz.evento_responde_id not in vistos:
+        padre = db.query(BitacoraLogsSimple).filter(
+            BitacoraLogsSimple.id == raiz.evento_responde_id
+        ).first()
+        if not padre:
+            break
+        raiz = padre
+        vistos.add(raiz.id)
+
+    # Todos los eventos del hilo.
+    eventos = [raiz]
+    pendientes = [raiz.id]
+    ids = {raiz.id}
+    while pendientes:
+        hijos = db.query(BitacoraLogsSimple).filter(
+            BitacoraLogsSimple.evento_responde_id.in_(pendientes)
+        ).all()
+        pendientes = []
+        for h in hijos:
+            if h.id not in ids:
+                ids.add(h.id)
+                eventos.append(h)
+                pendientes.append(h.id)
+
+    doc = str(user.num_document or "").strip()
+    if doc:
+        me_token = f"- {doc}"
+        for ev in eventos:
+            if (ev.registrado_por or "").strip().endswith(me_token):
+                return
+            partes = [p.strip() for p in (ev.participantes or "").split(",")]
+            if any(p.endswith(me_token) for p in partes):
+                return
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="No participas en esta conversación de la bitácora.",
+    )
+
+
 @router.put("/eventos/{evento_id}/reabrir", summary="Reabrir conversación del evento")
 def reabrir_evento(evento_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """
@@ -2110,6 +2202,7 @@ def reabrir_evento(evento_id: int, db: Session = Depends(get_db), user: User = D
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes permiso para acceder a la bitácora de formatos."
         )
+    _exigir_acceso_conversacion(db, evento_id, user)
     try:
         evento = reabrir_evento_service(evento_id, user.name, user.num_document, db)
         return {"message": "🔄 Conversación reabierta correctamente", "data": evento}
@@ -2148,6 +2241,7 @@ def create_bitacora_log_endpoint(
     """
     Endpoint: crea un registro en la tabla bitacora_logs_simple.
     """
+    _exigir_acceso_conversacion(db, evento_id, current_user)
     new_log = response_bitacora_log_simple(db, log_data, current_user, evento_id)
     return {
         "message": "✅ respuesta creado exitosamente",
@@ -2160,6 +2254,7 @@ def obtener_conversacion(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    _exigir_acceso_conversacion(db, evento_id, current_user)
     conversacion = obtener_conversacion_completa(db, evento_id)
     if not conversacion:
         raise HTTPException(status_code=404, detail="Evento no encontrado")
@@ -2179,6 +2274,7 @@ def finalizar_conversacion_endpoint(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No tienes permisos para finalizar la conversación."
         )
+    _exigir_acceso_conversacion(db, evento_id, current_user)
     usuario = f"{current_user.name} - {current_user.num_document}"
     return finalizar_conversacion_completa(db, evento_id, usuario)
 

@@ -3,6 +3,7 @@ import base64
 from collections import defaultdict
 from io import BytesIO
 import json
+import re
 import math
 import os
 import threading
@@ -1098,6 +1099,7 @@ async def post_create_response(
     create_approvals: bool = True,
     status = None,  # ResponseStatus
     send_notifications: bool = True,
+    reservas_consecutivo: Optional[dict] = None,
 ):
     """
     Función modificada para incluir el estado y el envío de correos EN BACKGROUND.
@@ -1183,10 +1185,21 @@ async def post_create_response(
         # Consecutivo automático: el número se pone al ENVIAR, en esta misma
         # transacción (informe 22-nov, 3.2). Un borrador no gasta número; lo
         # recibe en close-response.
+        # Si el formato se abrió con números reservados (3-dic-2026), se usan
+        # esos; en un borrador también se guardan, porque ya están gastados.
         consecutivos_asignados = {}
+        from app.core import consecutivos
         if status == ResponseStatus.submitted:
-            from app.core import consecutivos
-            consecutivos_asignados = consecutivos.asignar(db, response.id, form_id)
+            consecutivos_asignados = consecutivos.asignar(
+                db, response.id, form_id,
+                reservas=reservas_consecutivo, user_id=user_id,
+            )
+        elif reservas_consecutivo:
+            consecutivos_asignados = consecutivos.asignar(
+                db, response.id, form_id,
+                reservas=reservas_consecutivo, user_id=user_id,
+                solo_reservados=True,
+            )
 
         db.commit()
         db.refresh(response)
@@ -2816,10 +2829,28 @@ def update_user_info_in_db(db: Session, user: User, update_data: UserUpdateInfo)
         if db.query(User).filter(User.telephone == update_data.telephone, User.id != user.id).first():
             raise HTTPException(status_code=400, detail="Teléfono ya está en uso por otro usuario")
 
+    # Documento (auditoría 3-dic, W-A5): la bitácora identifica a cada quien
+    # por su documento, así que cambiárselo al de otro daba acceso a sus
+    # eventos y conversaciones. Solo el admin cambia el suyo, y validado.
+    nuevo_doc = str(update_data.num_document or "").strip()
+    if nuevo_doc != str(user.num_document or "").strip():
+        if getattr(user.user_type, "value", user.user_type) != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="El documento de identidad no se puede cambiar desde el perfil. Pídeselo a un administrador.",
+            )
+        if not re.fullmatch(r"[A-Za-z0-9.\-]{3,30}", nuevo_doc):
+            raise HTTPException(
+                status_code=400,
+                detail="El documento solo puede tener letras, números, puntos o guiones (3 a 30 caracteres).",
+            )
+        if db.query(User).filter(User.num_document == nuevo_doc, User.id != user.id).first():
+            raise HTTPException(status_code=400, detail="Ese documento ya lo tiene otro usuario")
+        user.num_document = nuevo_doc
+
     # Actualizar campos
     user.email = update_data.email
     user.name = update_data.name
-    user.num_document = update_data.num_document
     user.telephone = update_data.telephone
 
     db.commit()
@@ -8378,9 +8409,14 @@ def get_bitacora_eventos_by_user(db: Session, current_user: User):
         "%- {num_document}, %" para garantizar token completo y evitar leak
         entre num_document que son substring uno del otro.
     """
-    me_doc = str(current_user.num_document)
+    me_doc = str(current_user.num_document or "").strip()
+    if not me_doc:
+        return []
     me_label = f"{current_user.name} - {me_doc}"
-    suffix_pattern = f"%- {me_doc}"
+    # Auditoría 3-dic, W-A5: el documento va escapado. Sin esto, un
+    # num_document "%" volvía el patrón "%- %" y traía TODOS los eventos.
+    doc_like = me_doc.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    suffix_pattern = f"%- {doc_like}"
 
     participants_with_trailing = func.concat(
         func.coalesce(BitacoraLogsSimple.participantes, ''),
@@ -8393,8 +8429,8 @@ def get_bitacora_eventos_by_user(db: Session, current_user: User):
             .filter(
                 or_(
                     BitacoraLogsSimple.registrado_por == me_label,
-                    BitacoraLogsSimple.registrado_por.like(suffix_pattern),
-                    participants_with_trailing.like(f"%- {me_doc}, %"),
+                    BitacoraLogsSimple.registrado_por.like(suffix_pattern, escape="\\"),
+                    participants_with_trailing.like(f"%- {doc_like}, %", escape="\\"),
                 )
             )
             .order_by(BitacoraLogsSimple.created_at.desc())

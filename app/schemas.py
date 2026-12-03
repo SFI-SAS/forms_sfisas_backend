@@ -639,7 +639,10 @@ class ResponseItem(BaseModel):
     response: Union[str, dict, bool]  # ✅ Ahora puede ser string, dict o booleano
     file_path: Optional[str] = None
     repeated_id: Optional[str] = None
-    
+    # Comprobante del consecutivo reservado al abrir el formato (ver
+    # app/core/consecutivos.reservar). Solo lo traen los campos consecutivos.
+    consecutivo_token: Optional[str] = None
+
 class AnswerHistoryCreate(BaseModel):
     response_id: int
     previous_answer_id: Optional[int] = None

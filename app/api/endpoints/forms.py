@@ -1732,6 +1732,32 @@ def get_consecutivos_proximo(
     return {"proximos": proximos}
 
 
+@router.post("/{form_id}/consecutivos/reservar")
+def reservar_consecutivos(
+    form_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Aparta el número de cada campo consecutivo al abrir el formato para
+    diligenciar (3-dic-2026). El número se muestra dentro del campo, bloqueado,
+    y es el que queda guardado al enviar si se manda con su `token`.
+
+    Si no se envía, el número se pierde (salto en la numeración): es el costo
+    aceptado de mostrar el número definitivo desde el principio.
+
+    Devuelve {"reservas": {"<question_id>": {"valor": "PED-0058", "token": "..."}}}.
+    """
+    from app.core import consecutivos
+
+    form = db.query(Form).filter(Form.id == form_id).first()
+    ensure_access_to_form(db, current_user, form)
+    if not form.is_enabled:
+        return {"reservas": {}}
+    reservas = consecutivos.reservar(db, form_id, current_user.id)
+    db.commit()
+    return {"reservas": {str(q): r for q, r in reservas.items()}}
+
+
 @router.get("/{form_id}/questions")
 def get_form_questions(
     form_id: int,

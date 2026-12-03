@@ -1011,6 +1011,33 @@ class FormSequence(Base):
     updated_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
 
+class FormSequenceReservation(Base):
+    """Número de consecutivo apartado al abrir un formato (3-dic-2026).
+
+    Si quien lo apartó vuelve a abrir el formato, recibe el MISMO número. Si no
+    lo usa antes de `expires_at`, el número se le da al siguiente que abra el
+    formato (reciclado), para no dejar huecos. `used_at` se llena cuando el
+    número queda guardado en un registro. Ver app/core/consecutivos.py.
+    """
+    __tablename__ = 'form_sequence_reservations'
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    form_id = Column(BigInteger, ForeignKey('forms.id', ondelete='CASCADE'), nullable=False)
+    question_id = Column(BigInteger, ForeignKey('questions.id', ondelete='CASCADE'), nullable=False)
+    period = Column(String(4), nullable=False, default='', server_default='')
+    numero = Column(BigInteger, nullable=False)
+    valor = Column(String(255), nullable=False)
+    user_id = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(TIMESTAMP(timezone=True), nullable=False)
+    used_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    response_id = Column(BigInteger, ForeignKey('responses.id', ondelete='SET NULL'), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint('form_id', 'question_id', 'period', 'numero', name='uq_form_seq_reserva_numero'),
+        Index('ix_form_seq_reserva_libres', 'form_id', 'question_id', 'period', 'used_at'),
+    )
+
+
 class SignatureCodePerson(Base):
     """Firmante que NO acepta el registro biométrico y firma con un código.
 

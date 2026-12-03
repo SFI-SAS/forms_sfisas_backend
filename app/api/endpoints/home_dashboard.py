@@ -746,9 +746,14 @@ def list_pending_bitacora_events_for_me(
         "%- {num_document}, %" para asegurar token completo (evita falsos
         positivos por substring entre num_documents).
     """
-    me_doc = str(current_user.num_document)
+    me_doc = str(current_user.num_document or "").strip()
+    if not me_doc:
+        return []
     me_label = f"{current_user.name} - {me_doc}"
-    suffix_pattern = f"%- {me_doc}"  # sufijo: "...- 12345"
+    # Auditoría 3-dic, W-A5: el documento va escapado. Sin esto, un
+    # num_document "%" volvía el patrón "%- %" y traía TODOS los eventos.
+    doc_like = me_doc.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    suffix_pattern = f"%- {doc_like}"  # sufijo: "...- 12345"
 
     # Para participantes: agregamos ', ' al final del campo y buscamos el token
     # como "%- 12345, %". Garantiza que matchee el token completo, incluso si es
@@ -763,8 +768,8 @@ def list_pending_bitacora_events_for_me(
         .filter(
             or_(
                 BitacoraLogsSimple.registrado_por == me_label,
-                BitacoraLogsSimple.registrado_por.like(suffix_pattern),
-                participants_with_trailing.like(f"%- {me_doc}, %"),
+                BitacoraLogsSimple.registrado_por.like(suffix_pattern, escape="\\"),
+                participants_with_trailing.like(f"%- {doc_like}, %", escape="\\"),
             ),
             BitacoraLogsSimple.estado != EstadoEvento.finalizado,
         )
