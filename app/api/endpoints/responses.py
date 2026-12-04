@@ -155,6 +155,35 @@ async def save_response(  # 🆕 Ahora es async
 
     return result
 
+def _quitar_consecutivos_del_lote(db: Session, answer) -> bool:
+    """Modo lote de save-answers: answer_text es un JSON {question_id: valor}.
+    Quita las preguntas con consecutivo automático (el número no se escribe a
+    mano). Devuelve False si no queda nada que guardar. Si el texto no es un
+    JSON de ese tipo, no lo toca: create_answer_in_db responde el 400."""
+    try:
+        lote = json.loads(answer.answer_text or "")
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(lote, dict):
+        return True
+    limpio = {k: v for k, v in lote.items() if not consecutivos.es_consecutivo(db, k)}
+    if len(limpio) == len(lote):
+        return True
+    if not limpio:
+        return False
+    answer.answer_text = json.dumps(limpio, ensure_ascii=False)
+    return True
+
+
+def _consecutivo_sin_cambios(db: Session, question_id, actual, nuevo) -> bool:
+    """True si la pregunta es consecutivo y el texto no cambia. La pantalla de
+    edición puede volver a mandar el número tal cual; eso no es editarlo."""
+    return (
+        consecutivos.es_consecutivo(db, question_id)
+        and (actual or "").strip() == (nuevo or "").strip()
+    )
+
+
 def _rechazar_si_es_consecutivo(db: Session, question_id) -> None:
     """El consecutivo automático no se escribe ni se edita a mano (informe 22-nov, 3.2)."""
     if consecutivos.es_consecutivo(db, question_id):
@@ -393,7 +422,13 @@ async def create_answer(
 
         # Consecutivo automático: lo pone el servidor al enviar; lo que mande
         # la pantalla para ese campo se ignora (informe 22-nov, 3.2).
-        if isinstance(answer.question_id, int) and consecutivos.es_consecutivo(db, answer.question_id):
+        # En el modo de varias preguntas a la vez (question_id de texto y
+        # answer_text = JSON {qid: valor}) se quitan del JSON; antes pasaban y
+        # se podía escribir el número a mano (auditoría 4-dic, W-N1).
+        if isinstance(answer.question_id, int):
+            if consecutivos.es_consecutivo(db, answer.question_id):
+                continue
+        elif not _quitar_consecutivos_del_lote(db, answer):
             continue
 
         # Campo de respuesta única: el servidor lo exige, no solo la pantalla
@@ -946,6 +981,8 @@ def update_answer_text(payload: UpdateAnswerText, db: Session = Depends(get_db),
             form = db.query(Form).filter(Form.id == response.form_id).first()
             if form is not None:
                 _enforce_edit_permission(response, form, current_user, db)
+            if _consecutivo_sin_cambios(db, answer.question_id, answer.answer_text, payload.answer_text):
+                return {"message": "Respuesta actualiszada correctamente", "answer_id": answer.id}
             _rechazar_si_es_consecutivo(db, answer.question_id)
             unique_answers.exigir_unico(db, answer.question_id, payload.answer_text,
                                         response.form_id, response.id)
@@ -1525,7 +1562,11 @@ async def delete_answer(
         )
     # Aprobada = no se edita, salvo permiso de edición (A13).
     respuesta_aprobada.exigir_editable(db, response.id, current_user)
- 
+    # Borrar el número del consecutivo también es cambiarlo. Dentro de un
+    # repetidor el servidor no numera, así que borrar la fila sí se permite.
+    if answer.repeated_id is None and (answer.answer_text or "").strip():
+        _rechazar_si_es_consecutivo(db, answer.question_id)
+
     # Eliminar file_serial asociado si existe
     if answer.file_serial:
         db.delete(answer.file_serial)
@@ -2788,7 +2829,18 @@ async def update_answer(
             )
         # Aprobada = no se edita, salvo permiso de edición (A13).
         respuesta_aprobada.exigir_editable(db, response.id, current_user)
-        
+
+        # El número del consecutivo no se edita; reenviarlo igual no es editarlo.
+        if _consecutivo_sin_cambios(db, answer.question_id, answer.answer_text, answer_text):
+            return {
+                "message": "Answer updated successfully",
+                "id": answer.id,
+                "question_id": answer.question_id,
+                "response_id": answer.response_id,
+                "form_design_element_id": answer.form_design_element_id,
+                "old_value": answer.answer_text,
+                "new_value": answer.answer_text,
+            }
         _rechazar_si_es_consecutivo(db, answer.question_id)
         unique_answers.exigir_unico(db, answer.question_id, answer_text,
                                     response.form_id, response.id)

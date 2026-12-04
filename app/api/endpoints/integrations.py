@@ -34,6 +34,7 @@ from app.core.security import (
     create_integrator_token,
     INTEGRATOR_TOKEN_DAYS,
 )
+from app.core import consecutivos
 from app.crud import post_create_response
 from app.database import get_db
 from app.models import (
@@ -433,6 +434,10 @@ async def submit_integration_answer(
     for key, value in payload.answers.items():
         if key in walk.top_fields:
             field = walk.top_fields[key]
+            # El consecutivo lo puso post_create_response al enviar; el valor que
+            # mande el integrador se ignora (auditoría 4-dic, W-N5).
+            if consecutivos.es_consecutivo(db, field.id_question):
+                continue
             db.add(_build_answer(response_id, field, value, field.item_id or None))
         else:
             # Es un repeater

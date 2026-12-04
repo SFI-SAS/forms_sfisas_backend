@@ -2209,6 +2209,11 @@ def _config_consecutivo(question_type, cfg):
     tipo = getattr(question_type, "value", question_type)
     if str(tipo).lower() != "text":
         raise HTTPException(status_code=422, detail="El consecutivo automático solo se puede usar en campos de texto.")
+    # Reiniciar cada año sin el año en el número repetía «PED-0001» en 2026 y
+    # en 2027. Al guardar se incluye el año (auditoría 4-dic). Solo aquí, al
+    # guardar: las configuraciones ya guardadas no cambian de formato solas.
+    if c["reset_yearly"] and not c["with_year"]:
+        c["with_year"] = True
     return c
 
 

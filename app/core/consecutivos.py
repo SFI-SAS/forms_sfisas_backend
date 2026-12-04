@@ -383,6 +383,11 @@ def asignar(db: Session, response_id: int, form_id: int,
     if not campos:
         return {}
     reservas = reservas or {}
+    # Se bloquea el registro ANTES de mirar si ya tiene número: con dos envíos
+    # a la vez (doble clic), el segundo espera a que el primero confirme y ya
+    # ve el número puesto. Sin esto cada uno tomaba un número (auditoría 4-dic,
+    # W-N3).
+    db.query(Response.id).filter(Response.id == response_id).with_for_update().first()
     diseño = db.query(Form.form_design).filter(Form.id == form_id).scalar()
     if isinstance(diseño, str):
         import json

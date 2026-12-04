@@ -42,6 +42,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.core import consecutivos
 from app.core import field_access
 from app.core.security import SECRET_KEY, get_current_user
 from app.crud import get_bogota_time
@@ -274,6 +275,9 @@ def _write_answer(
     salida distintas.
     """
     if question_id is None or not element_id:
+        return False
+    # El consecutivo automatico no lo escribe nadie a mano (auditoria 4-dic).
+    if consecutivos.es_consecutivo(db, question_id):
         return False
 
     existing = (
