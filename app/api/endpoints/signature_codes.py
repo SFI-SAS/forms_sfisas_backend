@@ -7,6 +7,7 @@ Hoy para firmar hay que registrarse con la cara. Algunas personas no lo aceptan;
 para ellas se registra nombre, cédula y correo, y se les manda un código de 6
 dígitos que usarán al firmar.
 
+
 Cómo encaja sin tocar lo facial
 -------------------------------
 El registro facial no tiene tabla propia: es una answer de una pregunta
