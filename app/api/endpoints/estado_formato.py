@@ -86,3 +86,175 @@ def estado_formato(form_id: int, db: Session = Depends(get_db),
         "campos": campos,
         "diseno": diseno or [],
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Salud de la base (SM-91)
+# ─────────────────────────────────────────────────────────────────────────────
+# Lo que se encontró a mano el 11-dic (2.133 vínculos campo-formato repetidos,
+# registros de bitácora huérfanos…) en UNA lectura, para cualquier instalación.
+# Solo lee. Cada revisión devuelve cuántos casos hay y hasta 20 ejemplos.
+# Si una revisión falla (tabla que no existe en esa instalación), se informa
+# el error en esa revisión y las demás siguen.
+
+_EJEMPLOS = 20
+
+_REVISIONES = [
+    {
+        "clave": "vinculos_repetidos",
+        "titulo": "Campos vinculados dos veces al mismo formato",
+        "por_que_importa": "Inflan conteos y créditos. Desde el 11-dic la base no deja crear nuevos.",
+        "conteo": """
+            SELECT coalesce(sum(n - 1), 0) FROM (
+              SELECT count(*) n FROM form_questions GROUP BY form_id, question_id HAVING count(*) > 1) d""",
+        "ejemplos": """
+            SELECT form_id, question_id, count(*) - 1 AS sobran FROM form_questions
+            GROUP BY form_id, question_id HAVING count(*) > 1 ORDER BY 3 DESC LIMIT :lim""",
+    },
+    {
+        "clave": "campos_sin_formato",
+        "titulo": "Campos sin uso",
+        "por_que_importa": "Mismo criterio que «Campos sin uso» en Construir: sin formato, sin respuestas, "
+                           "fuera de todo diseño y sin reglas. Se pueden borrar desde allí.",
+        "conteo": r"""
+            WITH d AS (
+              SELECT DISTINCT (m[1])::bigint AS qid
+              FROM forms f, LATERAL regexp_matches(f.form_design, '"id_question"\s*:\s*"?(\d+)"?', 'g') m
+              WHERE f.form_design IS NOT NULL)
+            SELECT count(*) FROM questions q
+            WHERE NOT EXISTS (SELECT 1 FROM form_questions fq WHERE fq.question_id = q.id)
+              AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.question_id = q.id)
+              AND NOT EXISTS (SELECT 1 FROM relation_question_rule r WHERE r.id_question = q.id)
+              AND NOT EXISTS (SELECT 1 FROM d WHERE d.qid = q.id)""",
+        "ejemplos": r"""
+            WITH d AS (
+              SELECT DISTINCT (m[1])::bigint AS qid
+              FROM forms f, LATERAL regexp_matches(f.form_design, '"id_question"\s*:\s*"?(\d+)"?', 'g') m
+              WHERE f.form_design IS NOT NULL)
+            SELECT q.id, q.question_text FROM questions q
+            WHERE NOT EXISTS (SELECT 1 FROM form_questions fq WHERE fq.question_id = q.id)
+              AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.question_id = q.id)
+              AND NOT EXISTS (SELECT 1 FROM relation_question_rule r WHERE r.id_question = q.id)
+              AND NOT EXISTS (SELECT 1 FROM d WHERE d.qid = q.id)
+            ORDER BY q.id DESC LIMIT :lim""",
+    },
+    {
+        "clave": "opciones_repetidas",
+        "titulo": "Opciones repetidas dentro del mismo campo",
+        "por_que_importa": "La persona ve la misma opción dos veces en la lista.",
+        "conteo": """
+            SELECT coalesce(sum(n - 1), 0) FROM (
+              SELECT count(*) n FROM options
+              GROUP BY question_id, lower(btrim(option_text)) HAVING count(*) > 1) d""",
+        "ejemplos": """
+            SELECT question_id, min(option_text) AS opcion, count(*) - 1 AS sobran FROM options
+            GROUP BY question_id, lower(btrim(option_text)) HAVING count(*) > 1
+            ORDER BY 3 DESC LIMIT :lim""",
+    },
+    {
+        "clave": "listas_sin_campo_origen",
+        "titulo": "Listas que no dicen de qué campo toman sus valores",
+        "por_que_importa": "La lista puede salir vacía al diligenciar.",
+        "conteo": "SELECT count(*) FROM question_table_relations WHERE related_question_id IS NULL",
+        "ejemplos": """
+            SELECT r.question_id, q.question_text, r.name_table FROM question_table_relations r
+            JOIN questions q ON q.id = r.question_id
+            WHERE r.related_question_id IS NULL ORDER BY r.question_id DESC LIMIT :lim""",
+    },
+    {
+        "clave": "listas_sin_formato_origen",
+        "titulo": "Listas que no guardan de qué formato salen",
+        "por_que_importa": "Informativo: el formato se deduce del campo de origen. Afecta sobre todo al diseñador.",
+        "conteo": """
+            SELECT count(*) FROM question_table_relations
+            WHERE related_form_id IS NULL AND related_question_id IS NOT NULL""",
+        "ejemplos": """
+            SELECT r.question_id, q.question_text, r.related_question_id FROM question_table_relations r
+            JOIN questions q ON q.id = r.question_id
+            WHERE r.related_form_id IS NULL AND r.related_question_id IS NOT NULL
+            ORDER BY r.question_id DESC LIMIT :lim""",
+    },
+    {
+        "clave": "diseno_sin_vinculo",
+        "titulo": "Campos que están en el diseño pero no vinculados al formato",
+        "por_que_importa": "Se ven al diligenciar, pero pueden faltar en descargas, conteos y listas.",
+        "conteo": r"""
+            WITH d AS (
+              SELECT DISTINCT f.id AS form_id, (m[1])::bigint AS qid
+              FROM forms f, LATERAL regexp_matches(f.form_design, '"id_question"\s*:\s*"?(\d+)"?', 'g') m
+              WHERE f.form_design IS NOT NULL)
+            SELECT count(*) FROM d
+            WHERE NOT EXISTS (SELECT 1 FROM form_questions fq WHERE fq.form_id = d.form_id AND fq.question_id = d.qid)
+              AND EXISTS (SELECT 1 FROM questions q WHERE q.id = d.qid)""",
+        "ejemplos": r"""
+            WITH d AS (
+              SELECT DISTINCT f.id AS form_id, f.title, (m[1])::bigint AS qid
+              FROM forms f, LATERAL regexp_matches(f.form_design, '"id_question"\s*:\s*"?(\d+)"?', 'g') m
+              WHERE f.form_design IS NOT NULL)
+            SELECT d.form_id, d.title, d.qid AS question_id FROM d
+            WHERE NOT EXISTS (SELECT 1 FROM form_questions fq WHERE fq.form_id = d.form_id AND fq.question_id = d.qid)
+              AND EXISTS (SELECT 1 FROM questions q WHERE q.id = d.qid)
+            ORDER BY d.form_id DESC LIMIT :lim""",
+    },
+    {
+        "clave": "bitacora_sin_registro",
+        "titulo": "Registros de bitácora que apuntan a respuestas que ya no existen",
+        "por_que_importa": "Quedan huérfanos al borrar respuestas; ocupan espacio y no se pueden abrir.",
+        "conteo": """
+            SELECT count(*) FROM relation_bitacora rb
+            WHERE rb.id_response IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM responses r WHERE r.id = rb.id_response)""",
+        "ejemplos": """
+            SELECT rb.id, rb.id_response FROM relation_bitacora rb
+            WHERE rb.id_response IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM responses r WHERE r.id = rb.id_response)
+            ORDER BY rb.id DESC LIMIT :lim""",
+    },
+    {
+        "clave": "tipos_desconocidos",
+        "titulo": "Campos con un tipo que el sistema no reconoce",
+        "por_que_importa": "Se muestran como texto sin avisar (una firma dañada se vería como texto).",
+        "conteo": """
+            SELECT count(*) FROM questions
+            WHERE lower(cast(question_type AS varchar)) <> ALL (cast(:tipos AS varchar[]))""",
+        "ejemplos": """
+            SELECT id, question_text, cast(question_type AS varchar) AS tipo FROM questions
+            WHERE lower(cast(question_type AS varchar)) <> ALL (cast(:tipos AS varchar[]))
+            ORDER BY id DESC LIMIT :lim""",
+    },
+]
+
+
+@router.get("/salud")
+def salud_de_la_base(db: Session = Depends(get_db),
+                     current_user: User = Depends(require_roles([UserType.admin]))):
+    """Problemas de integridad de la base, con conteo y hasta 20 ejemplos de cada uno.
+
+    Solo lee. Pensado para el administrador y para el diagnóstico de ArIA.
+    """
+    from sqlalchemy import text
+    from app.models import QuestionType
+
+    tipos = [t.value for t in QuestionType]
+    revisiones = []
+    for r in _REVISIONES:
+        params = {"lim": _EJEMPLOS, "tipos": tipos}
+        item = {"clave": r["clave"], "titulo": r["titulo"], "por_que_importa": r["por_que_importa"]}
+        try:
+            # SAVEPOINT: si una revisión falla, no deja la transacción abortada
+            # para las siguientes.
+            with db.begin_nested():
+                item["cantidad"] = int(db.execute(text(r["conteo"]), params).scalar() or 0)
+                item["ejemplos"] = [dict(f._mapping) for f in
+                                    db.execute(text(r["ejemplos"]), params)] if item["cantidad"] else []
+        except Exception as e:  # tabla o columna que no existe en esta instalación
+            item["cantidad"] = None
+            item["ejemplos"] = []
+            item["error"] = str(e).splitlines()[0][:200]
+        revisiones.append(item)
+
+    return {
+        "total_problemas": sum(i["cantidad"] or 0 for i in revisiones),
+        "revisiones": revisiones,
+        "resumen": {i["clave"]: i["cantidad"] for i in revisiones},
+    }

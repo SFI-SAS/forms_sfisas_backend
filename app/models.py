@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from app.database import Base
 import enum
+import logging
 import json
 from sqlalchemy import TypeDecorator
 
@@ -68,7 +69,14 @@ class CaseInsensitiveEnum(TypeDecorator):
             for member in self.enum_class:
                 if member.value == value_lower or member.name == value_lower:
                     return member
-            # Si aún no existe, retornar el valor por defecto o lanzar error
+            # No se reconoce: se sigue mostrando como texto para no romper la
+            # pantalla, pero queda escrito en el registro del servidor (SM-93).
+            # Un campo de firma con el tipo dañado se vería como texto y nadie
+            # se enteraría. GET /estado/salud los cuenta ("tipos_desconocidos").
+            logging.getLogger(__name__).warning(
+                "Tipo desconocido %r en %s: se trata como 'text'.",
+                value, self.enum_class.__name__,
+            )
             return self.enum_class.text  # valor por defecto
 
 # ====== ENUMS ======
