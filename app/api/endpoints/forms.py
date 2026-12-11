@@ -1,5 +1,6 @@
 
 import logging
+import re
 import os
 from collections import defaultdict
 from pathlib import Path
@@ -5938,23 +5939,38 @@ def get_question_labels_from_form_design(form_design: list) -> dict:
 def _movimiento_to_number(value):
     """Convierte un answer_text a número para totalizar columnas numéricas.
 
-    Tolera símbolos de moneda y separadores de miles/decimales comunes en
-    Colombia. Devuelve None si el valor no es numérico (se ignora en la suma).
+    Mismas reglas que el lector de la web (parseNumeroFormateado):
+    "COP $ 12.000" → 12000, "12.000" → 12000 (punto de miles solo si separa
+    grupos de tres), "1.234,56" → 1234.56, "41.5" → 41.5, "30 %" → 0.3.
+    Devuelve None si el valor no es numérico (se ignora en la suma).
     """
     if value is None:
         return None
-    s = str(value).strip().replace("$", "").replace(" ", "")
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().upper()
     if s == "":
         return None
-    if "," in s and "." in s:
-        # 1.234,56 -> coma decimal, punto miles
+    es_porcentaje = "%" in s
+    s = s.replace("%", "")
+    s = re.sub(r"[A-Z]{3}", "", s)
+    s = re.sub(r"[$€£¥₹\s]", "", s)
+    if s == "":
+        return None
+    negativo = s.startswith("-")
+    if negativo:
+        s = s[1:]
+    if "," in s:
         s = s.replace(".", "").replace(",", ".")
-    elif "," in s and "." not in s:
-        s = s.replace(",", ".")
+    elif re.fullmatch(r"[1-9]\d{0,2}(\.\d{3})+", s):
+        s = s.replace(".", "")
     try:
-        return float(s)
+        n = float(s)
     except (TypeError, ValueError):
         return None
+    if negativo:
+        n = -n
+    return n / 100 if es_porcentaje else n
 
 
 def _build_movimiento_consolidado(result, page, page_size, date_from, date_to,

@@ -56,23 +56,32 @@ logger = logging.getLogger(__name__)
 # Texto → número, con la misma tolerancia que `_movimiento_to_number`
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# Quita el signo de peso y los espacios; si hay coma Y punto, el punto es de
-# miles; si solo hay coma, es el decimal. Lo que no quede como un número se
-# ignora (NULL), igual que en Python, donde `float()` lanzaba y se devolvía None.
+# Las mismas reglas que `_movimiento_to_number` y que el lector de la web
+# (parseNumeroFormateado):
+#   · se quitan el código de moneda (COP, USD…), los símbolos y los espacios;
+#   · con coma, la coma es el decimal y los puntos son de miles;
+#   · sin coma, los puntos son de miles solo si separan grupos de tres
+#     ("12.000", "1.234.567"); si no, el punto es decimal ("41.5");
+#   · "30 %" vale 0.3.
+# Lo que no quede como un número se ignora (NULL).
 def _expr_numero(expr_texto: str) -> str:
     """El convertidor de arriba, aplicado a una expresión de texto cualquiera."""
-    limpio = f"replace(replace(btrim({expr_texto}), '$', ''), ' ', '')"
+    sin_pct = f"replace(btrim({expr_texto}), '%', '')"
+    limpio = (
+        f"regexp_replace(regexp_replace(upper({sin_pct}), '[A-Z]{{3}}', '', 'g'),"
+        f" '[$€£¥₹[:space:]]', '', 'g')"
+    )
     normalizado = (
         "CASE"
-        f" WHEN {limpio} LIKE '%,%' AND {limpio} LIKE '%.%'"
-        f" THEN replace(replace({limpio}, '.', ''), ',', '.')"
-        f" WHEN {limpio} LIKE '%,%' THEN replace({limpio}, ',', '.')"
+        f" WHEN {limpio} LIKE '%,%' THEN replace(replace({limpio}, '.', ''), ',', '.')"
+        f" WHEN {limpio} ~ '^-?[1-9][0-9]{{0,2}}([.][0-9]{{3}})+$' THEN replace({limpio}, '.', '')"
         f" ELSE {limpio} END"
     )
-    return (
+    numero = (
         f"CASE WHEN ({normalizado}) ~ '^[-+]?[0-9]*[.]?[0-9]+([eE][-+]?[0-9]+)?$'"
         f" THEN ({normalizado})::numeric ELSE NULL END"
     )
+    return f"(CASE WHEN strpos({expr_texto}, '%') > 0 THEN {numero} / 100 ELSE {numero} END)"
 
 
 def _expr_valor_de_columna(question_ids: List[int]) -> str:
