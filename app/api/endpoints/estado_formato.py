@@ -89,6 +89,124 @@ def estado_formato(form_id: int, db: Session = Depends(get_db),
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Estado de VARIOS formatos en una llamada (SM-26)
+# ─────────────────────────────────────────────────────────────────────────────
+# Para la "foto" de toda la estructura ArIA hacía una llamada por formato (190
+# viajes). Esta ruta devuelve el mismo estado, formato por formato, en una sola.
+# Reutiliza `estado_formato` tal cual: la respuesta de cada uno es IDÉNTICA a la
+# de GET /estado/formatos/{id}. Solo lee.
+
+_MAX_LOTE = 500
+
+
+@router.get("/formatos")
+def estado_formatos_lote(ids: str = "", todos: bool = False, sin_diseno: bool = False,
+                         db: Session = Depends(get_db),
+                         current_user: User = Depends(require_roles([UserType.admin, UserType.creator]))):
+    """Estado de varios formatos: `?ids=12,45,78` o `?todos=true`.
+
+    `sin_diseno=true` omite el diseño de cada formato (lo más pesado).
+    Los ids que no existen van en `no_encontrados`; no hacen fallar el lote.
+    """
+    if todos:
+        lista = [r.id for r in db.query(Form.id).order_by(Form.id)]
+    else:
+        lista = []
+        for pedazo in ids.split(","):
+            pedazo = pedazo.strip()
+            if not pedazo:
+                continue
+            if not pedazo.isdigit():
+                raise HTTPException(status_code=400, detail=f"Id de formato no válido: {pedazo!r}")
+            if int(pedazo) not in lista:
+                lista.append(int(pedazo))
+        if not lista:
+            raise HTTPException(status_code=400, detail="Indica los formatos con ?ids=1,2,3 o usa ?todos=true.")
+    if len(lista) > _MAX_LOTE:
+        raise HTTPException(status_code=400,
+                            detail=f"Son {len(lista)} formatos; el máximo por llamada es {_MAX_LOTE}.")
+
+    # Todo en pocas consultas (no ~8 por formato). Armado igual que `estado_formato`;
+    # la prueba de que da lo mismo está en la nota de SM-26.
+    forms = {f.id: f for f in db.query(Form).filter(Form.id.in_(lista))}
+    no_encontrados = [i for i in lista if i not in forms]
+    presentes = [i for i in lista if i in forms]
+    if not presentes:
+        return {"cantidad": 0, "formatos": [], "no_encontrados": no_encontrados}
+
+    carpetas = {c.id: c for c in db.query(FormCategory).filter(
+        FormCategory.id.in_({f.id_category for f in forms.values() if f.id_category}))}
+    qids_por_form = {}
+    for r in db.query(FormQuestion).filter(FormQuestion.form_id.in_(presentes)).order_by(FormQuestion.id):
+        qids_por_form.setdefault(r.form_id, []).append(r.question_id)
+    todos_qids = {q for l in qids_por_form.values() for q in l}
+    preguntas = {q.id: q for q in db.query(Question).filter(Question.id.in_(todos_qids))} if todos_qids else {}
+    cats = {c.id: c for c in db.query(QuestionCategory)}
+    opciones = {}
+    if todos_qids:
+        for o in db.query(Option).filter(Option.question_id.in_(todos_qids)).order_by(Option.id):
+            opciones.setdefault(o.question_id, []).append(o.option_text)
+    origen = {r.question_id: r for r in db.query(QuestionTableRelation)
+              .filter(QuestionTableRelation.question_id.in_(todos_qids))} if todos_qids else {}
+    filtros = {}
+    for c in db.query(QuestionFilterCondition).filter(QuestionFilterCondition.form_id.in_(presentes)):
+        filtros.setdefault((c.form_id, c.filtered_question_id), []).append({
+            "fuente": c.source_question_id, "condicion": c.condition_question_id,
+            "operador": c.operator, "valor": c.expected_value, "solo_ultimo": c.use_latest_only,
+            "formato_que_cita": c.ref_form_id})
+    asignados = {}
+    for fm_id, u in (db.query(FormModerators.form_id, User).join(User, FormModerators.user_id == User.id)
+                     .filter(FormModerators.form_id.in_(presentes)).order_by(User.name)):
+        asignados.setdefault(fm_id, []).append(
+            {"id": u.id, "nombre": u.name, "email": u.email, "documento": u.num_document})
+
+    formatos = []
+    for form_id in presentes:
+        form = forms[form_id]
+        carpeta = carpetas.get(form.id_category) if form.id_category else None
+        campos = []
+        for qid in qids_por_form.get(form_id, []):
+            q = preguntas.get(qid)
+            if not q:
+                continue
+            cat = cats.get(q.id_category)
+            padre = cats.get(cat.parent_id) if cat and cat.parent_id else None
+            r = origen.get(qid)
+            campos.append({
+                "id": q.id, "texto": q.question_text, "tipo": q.question_type.value
+                if hasattr(q.question_type, "value") else q.question_type,
+                "propio": q.id_form == form_id, "obligatorio": bool(q.required), "unico": bool(q.unique_answer),
+                "descripcion": q.description,
+                "categoria": {"id": cat.id, "nombre": cat.name, "padre": padre.name if padre else None} if cat else None,
+                "opciones": opciones.get(qid, []),
+                "origen": {"tabla": r.name_table, "campo": r.field_name, "formato": r.related_form_id,
+                           "pregunta": r.related_question_id, "usuario_logueado": r.logged_user_part} if r else None,
+                "filtros": filtros.get((form_id, qid), []),
+            })
+        estado = {
+            "formato": {"id": form.id, "titulo": form.title, "descripcion": form.description,
+                        "tipo": form.format_type.value if hasattr(form.format_type, "value") else form.format_type,
+                        "publicado": bool(form.is_enabled),
+                        "estado": getattr(getattr(form, "form_status", None), "value", None),
+                        "carpeta": {"id": carpeta.id, "nombre": carpeta.name} if carpeta else None,
+                        "modo_aprobacion": form.approval_mode, "creador": form.user_id,
+                        "asignados": asignados.get(form_id, [])},
+            "campos": campos,
+        }
+        if not sin_diseno:
+            diseno = form.form_design
+            if isinstance(diseno, str):
+                try:
+                    diseno = json.loads(diseno)
+                except ValueError:
+                    diseno = []
+            estado["diseno"] = diseno or []
+        formatos.append(estado)
+
+    return {"cantidad": len(formatos), "formatos": formatos, "no_encontrados": no_encontrados}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Salud de la base (SM-91)
 # ─────────────────────────────────────────────────────────────────────────────
 # Lo que se encontró a mano el 11-dic (2.133 vínculos campo-formato repetidos,
