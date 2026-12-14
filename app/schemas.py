@@ -655,6 +655,11 @@ class QuestionAnswerDetailSchema(BaseModel):
     question_text: str
     answer_text: Optional[str]
     file_path: Optional[str]
+    # Aditivo: sin esto quien lee un registro no sabe a qué repetidor ni a qué
+    # fila pertenece cada answer, y una tabla de varias filas se lee como
+    # respuestas sueltas repetidas.
+    repeated_id: Optional[str] = None
+    repeater_row_index: Optional[int] = None
     
     class Config:
         from_attributes = True

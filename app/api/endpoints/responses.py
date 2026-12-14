@@ -84,6 +84,8 @@ async def save_response(  # 🆕 Ahora es async
     responses: List[ResponseItem] = Body(...),
     mode: str = Query("online", enum=["online", "offline"]),
     action: str = Query("send", enum=["send", "send_and_close"]),
+    privado: bool = Query(False, description="Con action=send en formato abierto: borrador privado "
+                                            "(no aparece en otros formatos)."),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     request: Request = None  # 🆕 Agregar Request
@@ -153,7 +155,37 @@ async def save_response(  # 🆕 Ahora es async
         reservas_consecutivo=reservas_consecutivo,
     )
 
+    # Borrador privado: se marca antes de que lleguen sus respuestas (van en
+    # llamadas aparte a /save-answers), así nunca queda visible para otros formatos.
+    if privado and response_status == ResponseStatus.draft and isinstance(result, dict) and result.get("response_id"):
+        db.query(Response).filter(Response.id == result["response_id"]).update(
+            {Response.is_private: True}, synchronize_session=False)
+        db.commit()
+        result["is_private"] = True
+    else:
+        result["is_private"] = False
+
     return result
+
+
+@router.patch("/{response_id}/privado")
+def cambiar_privacidad_borrador(
+    response_id: int,
+    privado: bool = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Vuelve un borrador privado o compartido. Solo el dueño y solo mientras sea borrador."""
+    response = db.query(Response).filter(
+        Response.id == response_id,
+        Response.user_id == current_user.id,
+        Response.status == ResponseStatus.draft,
+    ).first()
+    if not response:
+        raise HTTPException(status_code=404, detail="Borrador no encontrado o ya enviado.")
+    response.is_private = bool(privado)
+    db.commit()
+    return {"response_id": response.id, "is_private": response.is_private}
 
 def _quitar_consecutivos_del_lote(db: Session, answer) -> bool:
     """Modo lote de save-answers: answer_text es un JSON {question_id: valor}.
@@ -533,8 +565,9 @@ async def close_response(
     # de FastAPI no siempre limpiaba bien — riesgo de respuesta en estado
     # inconsistente.
     try:
-        # Cambiar estado a submitted
+        # Cambiar estado a submitted (y deja de ser borrador privado)
         response.status = ResponseStatus.submitted
+        response.is_private = False
 
         # Crear aprobaciones
         form_approvals = db.query(FormApproval).filter(
@@ -1655,7 +1688,9 @@ async def get_response_with_complete_answers_and_history(
                 question_id=answer.question_id,
                 question_text=answer.question.question_text,
                 answer_text=answer.answer_text,
-                file_path=answer.file_path
+                file_path=answer.file_path,
+                repeated_id=getattr(answer, "repeated_id", None),
+                repeater_row_index=getattr(answer, "repeater_row_index", None),
             ))
 
     # Construir el historial de cambios

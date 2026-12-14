@@ -2374,6 +2374,7 @@ def get_responses_with_answers(
         result.append({
             "response_id": r.id,
             "status": r.status,
+            "is_private": bool(getattr(r, "is_private", False)),
             "submitted_at": r.submitted_at,
             "approval_status": approval_result["status"],
             "message": approval_result["message"],
@@ -2625,6 +2626,7 @@ def get_user_forms(
     page_size: int = 30,  # Cantidad de registros por página
     profile_id: Optional[int] = None,  # Si se pasa, filtra a los formatos de ese perfil
     activity_id: Optional[int] = None,  # Si se pasa, filtra a los formatos del usuario en esa actividad
+    sin_carpeta: bool = False,  # Solo los formatos que no están en ninguna carpeta (Inicio del explorador)
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -2649,7 +2651,7 @@ def get_user_forms(
             page_size = 100
 
         # Obtener formularios paginados
-        forms_data = get_forms_by_user(db, current_user.id, page, page_size, profile_id=profile_id, activity_id=activity_id)
+        forms_data = get_forms_by_user(db, current_user.id, page, page_size, profile_id=profile_id, activity_id=activity_id, sin_carpeta=sin_carpeta)
 
         if not forms_data["items"]:
             raise HTTPException(
@@ -2703,6 +2705,7 @@ def get_completed_forms_for_user(
     activity_id: int = None,
     date_from: str = None,
     date_to: str = None,
+    sin_carpeta: bool = False,  # Solo los formatos que no están en ninguna carpeta (Inicio del explorador)
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -2727,7 +2730,7 @@ def get_completed_forms_for_user(
     if page < 1:
         page = 1
 
-    completed_forms_data = fetch_completed_forms_by_user(db, current_user.id, page, page_size, activity_id, date_from, date_to)
+    completed_forms_data = fetch_completed_forms_by_user(db, current_user.id, page, page_size, activity_id, date_from, date_to, sin_carpeta=sin_carpeta)
 
     if not completed_forms_data["items"]:
         raise HTTPException(status_code=404, detail="No completed forms found for this user")
@@ -7001,7 +7004,8 @@ def get_related_last_answers(
         .filter(
             Response.form_id == payload.form_id,
             Answer.question_id == payload.question_id_match,
-            Answer.answer_text == payload.value_base
+            Answer.answer_text == payload.value_base,
+            Response.is_private.is_(False),  # borrador privado: no sale en otros formatos
         )
         .distinct()
         .all()
@@ -7106,7 +7110,7 @@ def get_related_last_answers(
     if payload.only_latest_by_value:
         envios = (
             db.query(Response)
-            .filter(Response.form_id == payload.form_id)
+            .filter(Response.form_id == payload.form_id, Response.is_private.is_(False))
             .order_by(Response.submitted_at.desc(), Response.id.desc())
             .all()
         )

@@ -1021,6 +1021,7 @@ def get_file_answers(
         .filter(Answer.question_id.in_(target_ids))
         .filter(Answer.file_path.isnot(None))
         .filter(Answer.file_path != "")
+        .filter(Response.is_private.is_(False))  # borrador privado: no sale en otros formatos
         .order_by(Response.submitted_at.desc())
         .all()
     )
@@ -1839,7 +1840,9 @@ def get_serials_for_field(
             Response.status.in_([
                 ResponseStatus.draft,
                 ResponseStatus.submitted,
-            ])
+            ]),
+            # El borrador PRIVADO sí se excluye: no sale en otros formatos.
+            Response.is_private.is_(False),
         )
         .order_by(Response.submitted_at.desc())
         .all()
@@ -1881,6 +1884,11 @@ def get_answers_map_for_serial(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+
+    # Borrador privado: no se presta a otro formato (sí a su propio formato).
+    _origen = db.query(Response.form_id, Response.is_private).filter(Response.id == response_id).first()
+    if _origen and _origen.is_private and (target_form_id is None or int(target_form_id) != int(_origen.form_id)):
+        raise HTTPException(status_code=404, detail=f"No hay respuestas para el serial {response_id}")
 
     answers = (
         db.query(Answer)
@@ -2094,6 +2102,14 @@ def get_answers_map_for_serial(
                 bloque.extend(_filas_del_grupo(por_sub[sub_id][i]))
         sub_rows_raw.append(bloque)
 
+    # ── Filas separadas por repetidor (aditivo) ──────────────────────────────
+    # El bloque `__repeater__` de arriba mezcla las filas de TODOS los
+    # repetidores del envio y no ve un repetidor de una sola fila. Aqui va una
+    # entrada por repetidor, agrupada por `repeated_id`.
+    from app.core.repetidores_autofill import agrupar_por_repetidor, a_destino
+    repeaters_source = agrupar_por_repetidor(answers)
+    repeaters_local: list = []
+
     # ── Resolver hacia IDs del formulario destino ─────────────────────────────
     local_map: dict = {}
     repeater_rows_local: list = []
@@ -2144,6 +2160,12 @@ def get_answers_map_for_serial(
             if local_row:
                 repeater_rows_local.append(local_row)
 
+        _destino = db.query(Form).filter(Form.id == target_form_id).first()
+        repeaters_local = a_destino(
+            repeaters_source, rel_map, form_q_ids_set,
+            getattr(_destino, "form_design", None) if _destino else None,
+        )
+
         # Filas del sub-repetidor: misma traduccion, conservando el anidado.
         # El bloque vacio SI se conserva: la posicion en la lista es la fila del
         # padre a la que pertenece, y saltarsela correria todas las de despues.
@@ -2161,6 +2183,11 @@ def get_answers_map_for_serial(
         # Aditivo: un cliente viejo que no lo lea se comporta como antes.
         "subrepeater_rows_local": subrepeater_rows_local,
         "subrepeater_rows_source": sub_rows_raw,
+        # Aditivo: una entrada por repetidor del origen, con el repetidor del
+        # destino que la recibe. El diligenciar debe llenar cada repetidor con
+        # su bloque en vez de volcar `repeater_rows_local` en el primero.
+        "repeaters_source": repeaters_source,
+        "repeaters_local": repeaters_local,
     }
     
     

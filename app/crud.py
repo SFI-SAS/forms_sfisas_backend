@@ -1832,7 +1832,7 @@ def get_all_forms(db: Session):
         for form in forms
     ]
     
-def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int = 30, profile_id: Optional[int] = None, activity_id: Optional[int] = None):
+def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int = 30, profile_id: Optional[int] = None, activity_id: Optional[int] = None, sin_carpeta: bool = False):
     """
     Obtiene los formularios paginados sin form_design.
 
@@ -1865,6 +1865,8 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
             .filter(Form.is_enabled.is_(True))
             .distinct()
         )
+        if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
+            base_query = base_query.filter(Form.id_category.is_(None))
         total_count = base_query.count()
         forms = base_query.offset(offset).limit(page_size).all()
         result = []
@@ -2012,6 +2014,8 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
         )
     
     # Contar total de registros
+    if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
+        base_query = base_query.filter(Form.id_category.is_(None))
     total_count = base_query.count()
     
     # Obtener registros paginados
@@ -2261,7 +2265,7 @@ def get_unrelated_questions(db: Session, form_id: int):
     return unrelated_questions
 
 
-def fetch_completed_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int = 30, activity_id: int = None, date_from: str = None, date_to: str = None):
+def fetch_completed_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int = 30, activity_id: int = None, date_from: str = None, date_to: str = None, sin_carpeta: bool = False):
     """
     Recupera los formularios que el usuario ha completado con paginación.
 
@@ -2317,6 +2321,8 @@ def fetch_completed_forms_by_user(db: Session, user_id: int, page: int = 1, page
     base_query = base_query.distinct()  # Evitar duplicados si hay múltiples respuestas
     
     # Contar total de registros
+    if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
+        base_query = base_query.filter(Form.id_category.is_(None))
     total_count = base_query.count()
     
     # Obtener registros paginados
@@ -3164,6 +3170,7 @@ def get_related_or_filtered_answers_optimized(
         responses = (
             db.query(Response)
             .filter_by(form_id=condition.form_id)
+            .filter(Response.is_private.is_(False))  # borrador privado: no sale en otros formatos
             .order_by(Response.submitted_at.desc())
             .all()
         )
@@ -3332,6 +3339,7 @@ def get_related_or_filtered_answers_optimized(
                 Answer.question_id == relation.related_question_id,
                 Answer.answer_text.isnot(None),
                 Answer.answer_text != '',
+                Response.is_private.is_(False),  # borrador privado: no cuenta
             )
             .order_by(Response.submitted_at.desc(), Answer.id.desc())
             .first()
@@ -3464,6 +3472,7 @@ def get_related_or_filtered_answers_optimized(
                     FROM answers a
                     JOIN responses r ON r.id = a.response_id
                     WHERE r.form_id = ANY(:formatos)
+                      AND NOT r.is_private
                       AND (:preguntas IS NULL OR a.question_id = ANY(:preguntas))
                 ),
                 llaves AS (
@@ -3506,6 +3515,7 @@ def get_related_or_filtered_answers_optimized(
                 FROM answers a
                 JOIN responses r ON r.id = a.response_id
                 WHERE r.form_id = ANY(:formatos)
+                  AND NOT r.is_private
                   AND a.question_id = :llave
                   AND coalesce(a.answer_text, '') <> ''
                 ORDER BY a.answer_text, a.id
@@ -3534,7 +3544,8 @@ def get_related_or_filtered_answers_optimized(
         # `_reconstruct_answer_rows` lee estos campos por nombre, así que las
         # filas de SQLAlchemy le sirven igual que los objetos.
         ids_de_respuestas = select(Response.id).where(
-            Response.form_id.in_(form_ids_to_search)
+            Response.form_id.in_(form_ids_to_search),
+            Response.is_private.is_(False),  # borrador privado: no sale en otros formatos
         )
 
         all_answers = (
@@ -3627,7 +3638,8 @@ def get_related_or_filtered_answers_optimized(
                             "type": question.question_type.value
                         })
 
-                responses = db.query(Response).filter_by(form_id=form.id).all()
+                responses = db.query(Response).filter_by(form_id=form.id).filter(
+                    Response.is_private.is_(False)).all()
                 responses_data = []
 
                 for response in responses:
@@ -3701,7 +3713,7 @@ def get_related_or_filtered_answers_optimized(
 
         responses = db.query(Response).filter_by(
             form_id=relation.related_form_id
-        ).all()
+        ).filter(Response.is_private.is_(False)).all()
 
         serials = []               # ← puede tener duplicados
         correlations_map = {}      # ← igual que answers

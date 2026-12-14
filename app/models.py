@@ -358,6 +358,10 @@ class Response(Base):
     repeated_id = Column(String(80), nullable=True)
     submitted_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
     status = Column(Enum(ResponseStatus), default=ResponseStatus.draft, nullable=False)
+    # Borrador privado: un borrador que NO aparece en otros formatos (listas,
+    # autocompletados, última respuesta, seriales), ni siquiera a su dueño.
+    # Solo tiene sentido mientras status = draft: al enviar se pone en False.
+    is_private = Column(Boolean, default=False, server_default="false", nullable=False)
     sync_pendiente = Column(Boolean, default=False, nullable=False)
     # Respuesta que ESTA responde. NULL = diligenciamiento normal.
     #
