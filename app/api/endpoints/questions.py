@@ -1877,6 +1877,45 @@ def get_serials_for_field(
     }
     
     
+@router.get("/registro-por-valor/{question_id}")
+def get_registro_por_valor(
+    question_id: int,
+    value: str = Query(..., description="Valor elegido en la lista vinculada"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Registro de origen de un valor elegido en una lista vinculada.
+
+    Una lista vinculada (p. ej. NÚMERO DE PEDIDO ← PEDIDOS) solo trae VALORES: el
+    autocompletado por grupo llena con ellos los campos sueltos, pero las filas de
+    un repetidor viven en el envío de origen. Con el response_id que devuelve este
+    endpoint, el diligenciar pide `/serial-autofill` y llena también los
+    repetidores. Si el valor está en varios envíos se toma el más reciente.
+    """
+    from app.core.acceso_campos import puede_leer_campo_relacionado
+    if not puede_leer_campo_relacionado(current_user, question_id, db):
+        raise HTTPException(status_code=403, detail="No tienes acceso a las respuestas de este campo")
+
+    rel = db.query(QuestionTableRelation).filter(QuestionTableRelation.question_id == question_id).first()
+    valor = (value or "").strip()
+    if not rel or not rel.related_question_id or not valor:
+        return {"response_id": None}
+
+    fila = (
+        db.query(Response.id)
+        .join(Answer, Answer.response_id == Response.id)
+        .filter(
+            Answer.question_id == rel.related_question_id,
+            func.trim(Answer.answer_text) == valor,
+            Response.status.in_([ResponseStatus.draft, ResponseStatus.submitted]),
+            Response.is_private.is_(False),
+        )
+        .order_by(Response.id.desc())
+        .first()
+    )
+    return {"response_id": fila.id if fila else None}
+
+
 @router.get("/serial-autofill/{response_id}")
 def get_answers_map_for_serial(
     response_id: int,

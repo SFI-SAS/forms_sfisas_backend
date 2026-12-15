@@ -21,7 +21,8 @@ import app.models_audit  # noqa: F401  — registra NotificationSendLog en Base
 from app.api.endpoints import (
     alias, approvers, consultants, download_template, form_alerts, home_dashboard, integrations, list_form, pdf_router, profiles, projects, responses,
     responsibilitytransfer, users, forms, auth, questions, generic_activities, security, question_requests, rut,
-    tokens, support, public_view, external_signoff, edit_requests, signature_codes, estado_formato
+    tokens, support, public_view, external_signoff, edit_requests, signature_codes, estado_formato,
+    formatos_automaticos
 )
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -220,6 +221,8 @@ app.include_router(edit_requests.router, prefix="/edit-requests", tags=["Solicit
 app.include_router(signature_codes.router, prefix="/signature-codes", tags=["Firma por codigo"])
 # Estado completo de un formato en una lectura (ArIA compara lo pedido con lo que quedó).
 app.include_router(estado_formato.router, prefix="/estado", tags=["Estado"])
+# Formatos automáticos: un registro enviado crea solo el de otro formato (PEDIDO → COMANDA).
+app.include_router(formatos_automaticos.router, prefix="/formatos-automaticos", tags=["Formatos automáticos"])
 
 # ========================================
 # CREAR TABLAS
