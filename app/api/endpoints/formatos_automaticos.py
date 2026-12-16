@@ -28,9 +28,14 @@ enviado, no hace nada.
 En cadena: si el destino nace enviado y tiene a su vez reglas, también se
 disparan (PEDIDOS → COMANDA → DESPACHO), con tope de profundidad.
 
+Con condición (16-dic-2026): una regla puede pedir que lo respondido en el origen
+cumpla algo («crear DESPACHO solo si ¿ENTREGA A DOMICILIO? es SÍ»). Si no se
+cumple, no se crea nada y no queda corrida. Ver app/core/condicion_regla.py.
+
 Límites: las columnas de un SUB-repetidor y los campos de cálculo (los calcula
 la pantalla) no se llenan. El backend móvil no llama esto todavía.
 """
+import json
 import logging
 from types import SimpleNamespace
 from typing import Dict, List, Optional
@@ -39,6 +44,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core import condicion_regla as _cond
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models import Form, RelationBitacora, Response, ResponseStatus, User
@@ -177,10 +183,14 @@ async def disparar_reglas(db: Session, response_id: int, profundidad: int = 0,
         return salida
 
     reglas = db.execute(text(
-        "SELECT id, target_form_id, target_status FROM form_auto_rules "
+        "SELECT id, target_form_id, target_status, condicion FROM form_auto_rules "
         "WHERE source_form_id = :f AND is_active ORDER BY id"), {"f": origen.form_id}).fetchall()
     for regla in reglas:
         if solo_reglas is not None and regla.id not in solo_reglas:
+            continue
+        if regla.condicion and not _cond.cumple(regla.condicion, _valores_del_registro(db, origen.id, regla.condicion)):
+            logger.info("Formato automático: regla %s no aplica al registro %s (no cumple la condición)",
+                        regla.id, origen.id)
             continue
         # Reclama la corrida: si ya existe, otro aviso la hizo (o la está haciendo).
         run_id = db.execute(text(
@@ -234,10 +244,14 @@ def reglas_del_formato(form_id: int, db: Session = Depends(get_db),
     """Reglas activas de un formato de origen, para preguntar al enviar si se aplican.
     La ve quien diligencia: solo títulos de destino, nada de datos."""
     filas = db.execute(text(
-        "SELECT r.id, r.target_form_id, f.title AS target_title, r.target_status "
+        "SELECT r.id, r.target_form_id, f.title AS target_title, r.target_status, r.condicion "
         "FROM form_auto_rules r JOIN forms f ON f.id = r.target_form_id "
         "WHERE r.source_form_id = :f AND r.is_active ORDER BY r.id"), {"f": form_id}).mappings().all()
-    return [dict(x) for x in filas]
+    if not filas:
+        return []
+    etq = _etiquetas(db.query(Form.form_design).filter(Form.id == form_id).scalar())
+    return [{**{k: v for k, v in x.items() if k != "condicion"},
+             "condicion_texto": _cond.texto(x["condicion"], etq)} for x in filas]
 
 
 @router.get("/creados")
@@ -265,6 +279,58 @@ def creados_automaticamente(ids: str, db: Session = Depends(get_db),
     return {str(r["destino"]): {"origen": r["origen"], "formato_origen": r["formato_origen"]} for r in filas}
 
 
+def _valores_del_registro(db: Session, response_id: int, condicion) -> Dict[int, List[str]]:
+    """{question_id: [textos guardados]} de las preguntas que usa la condición.
+    Varios textos si la pregunta está en un repetidor (una por fila)."""
+    qids = _cond.preguntas(condicion)
+    if not qids:
+        return {}
+    filas = db.execute(text(
+        "SELECT question_id, answer_text FROM answers WHERE response_id = :r AND question_id = ANY(:q)"),
+        {"r": response_id, "q": qids}).fetchall()
+    out: Dict[int, List[str]] = {}
+    for f in filas:
+        out.setdefault(int(f.question_id), []).append(f.answer_text)
+    return out
+
+
+def _campos_del_formato(db: Session, form_id: int) -> List[dict]:
+    """Campos del formato que pueden ir en una condición: los que guardan un valor
+    (incluye los cálculos, que se guardan con su resultado). Con opciones si las tiene."""
+    diseno = db.query(Form.form_design).filter(Form.id == form_id).scalar()
+    if isinstance(diseno, str):
+        try:
+            diseno = json.loads(diseno)
+        except (TypeError, ValueError):
+            diseno = []
+    sin_valor = _TIPOS_SIN_VALOR - {"mathoperations"}
+    out: List[dict] = []
+    vistos = set()
+
+    def rec(items, rep):
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            props = it.get("props") or {}
+            tipo = it.get("type")
+            if tipo == "repeater":
+                rec(it.get("children"), props.get("label") or "Repetidor")
+                continue
+            q = it.get("linkExternalId") or it.get("id_question")
+            if q not in (None, "") and tipo not in sin_valor and str(q) not in vistos:
+                vistos.add(str(q))
+                opciones = props.get("options")
+                opciones = [o.get("label") or o.get("value") if isinstance(o, dict) else o
+                            for o in opciones] if isinstance(opciones, list) else []
+                etiqueta = props.get("label") or f"Campo {q}"
+                out.append({"question_id": int(q), "etiqueta": f"{rep} › {etiqueta}" if rep else etiqueta,
+                            "tipo": tipo, "opciones": [str(o) for o in opciones if o not in (None, "")][:200],
+                            "en_repetidor": bool(rep)})
+            rec(it.get("children"), rep)
+    rec(diseno if isinstance(diseno, list) else [], None)
+    return out
+
+
 # ── Configuración de reglas (admin/creador) ──────────────────────────────────
 
 @router.get("/reglas")
@@ -273,20 +339,33 @@ def listar_reglas(db: Session = Depends(get_db), current_user: User = Depends(ge
         raise HTTPException(status_code=403, detail="Solo administradores")
     filas = db.execute(text(
         "SELECT r.id, r.source_form_id, fo.title AS source_title, r.target_form_id, fd.title AS target_title, "
-        "r.target_status, r.is_active, r.created_at, "
+        "r.target_status, r.is_active, r.created_at, r.condicion, fo.form_design AS source_design, "
         "(SELECT count(*) FROM form_auto_runs x WHERE x.rule_id = r.id AND x.target_response_id IS NOT NULL) AS creados, "
         "(SELECT count(*) FROM form_auto_runs x WHERE x.rule_id = r.id AND x.error IS NOT NULL) AS fallidos "
         "FROM form_auto_rules r JOIN forms fo ON fo.id = r.source_form_id JOIN forms fd ON fd.id = r.target_form_id "
         "ORDER BY r.id")).mappings().all()
-    return [dict(f) for f in filas]
+    salida = []
+    for f in filas:
+        d = {k: v for k, v in f.items() if k != "source_design"}
+        d["condicion_texto"] = _cond.texto(f["condicion"], _etiquetas(f["source_design"])) if f["condicion"] else ""
+        salida.append(d)
+    return salida
 
 
 @router.post("/reglas")
 def crear_regla(source_form_id: int = Body(...), target_form_id: int = Body(...),
-                target_status: str = Body("submitted"),
+                target_status: str = Body("submitted"), condicion: Optional[dict] = Body(None),
                 db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     if not _es_admin(current_user):
         raise HTTPException(status_code=403, detail="Solo administradores")
+    try:
+        condicion = _cond.limpiar(condicion)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if condicion:
+        propias = {str(c["question_id"]) for c in _campos_del_formato(db, source_form_id)}
+        if any(str(q) not in propias for q in _cond.preguntas(condicion)):
+            raise HTTPException(status_code=422, detail="La condición usa un campo que no es del formato de origen.")
     if source_form_id == target_form_id:
         raise HTTPException(status_code=422, detail="El formato origen y el destino deben ser distintos")
     if target_status not in ("submitted", "draft"):
@@ -301,10 +380,12 @@ def crear_regla(source_form_id: int = Body(...), target_form_id: int = Body(...)
             "El formato destino no tiene campos que traigan datos del formato origen: "
             "no habría nada que llenar."))
     rid = db.execute(text(
-        "INSERT INTO form_auto_rules (source_form_id, target_form_id, target_status, created_by) "
-        "VALUES (:o, :d, :s, :u) ON CONFLICT (source_form_id, target_form_id) "
-        "DO UPDATE SET is_active = true, target_status = EXCLUDED.target_status RETURNING id"),
-        {"o": source_form_id, "d": target_form_id, "s": target_status, "u": current_user.id}).scalar()
+        "INSERT INTO form_auto_rules (source_form_id, target_form_id, target_status, created_by, condicion) "
+        "VALUES (:o, :d, :s, :u, CAST(:c AS jsonb)) ON CONFLICT (source_form_id, target_form_id) "
+        "DO UPDATE SET is_active = true, target_status = EXCLUDED.target_status, "
+        "condicion = EXCLUDED.condicion RETURNING id"),
+        {"o": source_form_id, "d": target_form_id, "s": target_status, "u": current_user.id,
+         "c": json.dumps(condicion, ensure_ascii=False) if condicion else None}).scalar()
     db.commit()
     return {"id": rid, "campos_vinculados": vinculos}
 
@@ -332,6 +413,15 @@ def borrar_regla(rule_id: int, db: Session = Depends(get_db), current_user: User
     if not n:
         raise HTTPException(status_code=404, detail="Regla no encontrada")
     return {"ok": True}
+
+
+@router.get("/campos-condicion/{form_id}")
+def campos_para_condicion(form_id: int, db: Session = Depends(get_db),
+                          current_user: User = Depends(get_current_user)):
+    """Campos del formato de origen para armar la condición de una regla."""
+    if not _es_admin(current_user):
+        raise HTTPException(status_code=403, detail="Solo administradores")
+    return {"campos": _campos_del_formato(db, form_id), "operadores": _cond.OPERADORES}
 
 
 @router.get("/formatos")

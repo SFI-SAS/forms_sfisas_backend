@@ -1,4 +1,4 @@
-"""Contadores del menú lateral (AsideMenu.astro): Aprobar, Recibir y Bitácora.
+"""Contadores del menú lateral (AsideMenu.astro): Aprobar, Recibir, Bitácora y Aprobar formatos.
 
 El menú los pedía a /approvals/pending/count, /receivers/pending/count y
 /bitacora/pending/count, que no existían: siempre daban 404 y nadie veía que
@@ -61,3 +61,20 @@ def bitacora_pendiente(db: Session = Depends(get_db), current_user: User = Depen
         logger.warning(f"[conteos_menu] bitácora de {current_user.id}: {e}")
         return {"count": 0}
     return {"count": len(eventos)}
+
+
+@router.get("/form-approvals/pending/count")
+def formatos_por_aprobar(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Construir › Aprobar formatos: formatos que su creador envió a aprobación.
+
+    La misma lista que /forms/pending-approval (form_status = 'enviado'), que
+    solo ve el administrador: a los demás se les responde 0."""
+    from app.models import Form, FormStatus
+    if getattr(getattr(current_user, "user_type", None), "name", None) != "admin":
+        return {"count": 0}
+    try:
+        n = db.query(Form.id).filter(Form.form_status == FormStatus.enviado).count()
+    except Exception as e:  # el menú no se rompe por un contador
+        logger.warning(f"[conteos_menu] formatos por aprobar: {e}")
+        n = 0
+    return {"count": n}
