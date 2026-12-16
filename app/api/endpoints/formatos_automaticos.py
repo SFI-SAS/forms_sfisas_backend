@@ -240,6 +240,31 @@ def reglas_del_formato(form_id: int, db: Session = Depends(get_db),
     return [dict(x) for x in filas]
 
 
+@router.get("/creados")
+def creados_automaticamente(ids: str, db: Session = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
+    """De una lista de registros, cuáles nacieron de un formato automático y de cuál.
+    Para marcarlos en «Mis respuestas» (prueba de usuario novato, 16-dic): la
+    COMANDA salía a nombre de quien hizo el pedido sin decir que se creó sola.
+    Solo responde por registros propios (o todos, si es admin/creador)."""
+    try:
+        lista = [int(x) for x in ids.split(",") if x.strip()][:500]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="ids debe ser una lista de números separados por coma")
+    if not lista:
+        return {}
+    filtro_dueno = "" if _es_admin(current_user) else " AND t.user_id = :u"
+    filas = db.execute(text(
+        "SELECT x.target_response_id AS destino, x.source_response_id AS origen, f.title AS formato_origen "
+        "FROM form_auto_runs x "
+        "JOIN responses t ON t.id = x.target_response_id "
+        "JOIN responses s ON s.id = x.source_response_id "
+        "JOIN forms f ON f.id = s.form_id "
+        "WHERE x.target_response_id = ANY(:ids)" + filtro_dueno),
+        {"ids": lista, "u": current_user.id}).mappings().all()
+    return {str(r["destino"]): {"origen": r["origen"], "formato_origen": r["formato_origen"]} for r in filas}
+
+
 # ── Configuración de reglas (admin/creador) ──────────────────────────────────
 
 @router.get("/reglas")

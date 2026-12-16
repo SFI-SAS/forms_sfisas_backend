@@ -1,0 +1,3 @@
+# Solo para desarrollo (pruebas automáticas). No se instala en producción.
+-r requirements.txt
+pytest==9.2.0

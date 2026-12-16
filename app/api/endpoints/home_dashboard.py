@@ -763,6 +763,19 @@ def list_pending_bitacora_events_for_me(
         ', '
     )
 
+    # Prueba de usuario novato 16-dic (B1): la pantalla guarda a los
+    # participantes SOLO con el nombre ("Recibidor Prueba"), sin "- cédula", y
+    # con el patrón de arriba nunca les salía el evento. Se reconoce también el
+    # nombre exacto como token completo de la lista (", " a ambos lados).
+    # Límite conocido: dos personas con el mismo nombre exacto se ven los
+    # eventos donde las nombraron.
+    from sqlalchemy import false as sa_false
+    me_name = str(current_user.name or "").strip()
+    name_like = me_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    participants_wrapped = func.concat(', ', func.coalesce(BitacoraLogsSimple.participantes, ''), ', ')
+    por_nombre = (participants_wrapped.like(f"%, {name_like}, %", escape="\\")
+                  if me_name else sa_false())
+
     rows = (
         db.query(BitacoraLogsSimple)
         .filter(
@@ -770,6 +783,7 @@ def list_pending_bitacora_events_for_me(
                 BitacoraLogsSimple.registrado_por == me_label,
                 BitacoraLogsSimple.registrado_por.like(suffix_pattern, escape="\\"),
                 participants_with_trailing.like(f"%- {doc_like}, %", escape="\\"),
+                por_nombre,
             ),
             BitacoraLogsSimple.estado != EstadoEvento.finalizado,
         )

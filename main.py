@@ -22,7 +22,7 @@ from app.api.endpoints import (
     alias, approvers, consultants, download_template, form_alerts, home_dashboard, integrations, list_form, pdf_router, profiles, projects, responses,
     responsibilitytransfer, users, forms, auth, questions, generic_activities, security, question_requests, rut,
     tokens, support, public_view, external_signoff, edit_requests, signature_codes, estado_formato,
-    formatos_automaticos
+    formatos_automaticos, conteos_menu
 )
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -223,6 +223,8 @@ app.include_router(signature_codes.router, prefix="/signature-codes", tags=["Fir
 app.include_router(estado_formato.router, prefix="/estado", tags=["Estado"])
 # Formatos automáticos: un registro enviado crea solo el de otro formato (PEDIDO → COMANDA).
 app.include_router(formatos_automaticos.router, prefix="/formatos-automaticos", tags=["Formatos automáticos"])
+# Contadores del menú lateral (Aprobar, Recibir, Bitácora): rutas completas, sin prefijo.
+app.include_router(conteos_menu.router, tags=["Contadores del menú"])
 
 # ========================================
 # CREAR TABLAS

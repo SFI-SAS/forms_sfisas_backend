@@ -78,7 +78,7 @@ def test_leer_plantilla_con_repetidor():
         ["Instrucciones", None, None, None, None, None, None, None],
     ])
     p = leer_plantilla(contenido, campos)
-    assert len(p.registros) == 2 and p.ids_sin_campo == ["999"] and p.etiquetas_raras == 1
+    assert len(p.registros) == 2 and p.ids_sin_campo == ["Viejo"]  # se avisa por el NOMBRE de la columna, no por el id and p.etiquetas_raras == 1
     r = p.registros[0]
     assert r.normal["e-cod"] == "MAT-1" and r.filas["rep"] == [{"e-can": 2}, {"e-can": 0.5}]
     assert r.fila_de[("rep", 1)] == 6 and p.registros[1].fila_excel == 8

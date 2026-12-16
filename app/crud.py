@@ -4113,7 +4113,9 @@ def get_user_by_document(db: Session, num_document: str):
 
 def generate_unique_serial(db: Session, length: int = 5) -> str:
     while True:
-        serial = ''.join(random.choices(string.ascii_uppercase + string.digits, k=length))
+        # Bandit B311 (auditoría 16-dic): `secrets` en vez de `random`, que se puede adivinar.
+        # Mismo formato: letras mayúsculas y dígitos.
+        serial = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(length))
         exists = db.query(AnswerFileSerial).filter(AnswerFileSerial.serial == serial).first()
         if not exists:
             return serial
@@ -8435,6 +8437,19 @@ def get_bitacora_eventos_by_user(db: Session, current_user: User):
         ', '
     )
 
+    # Prueba de usuario novato 16-dic (B1): la pantalla guarda a los
+    # participantes SOLO con el nombre ("Recibidor Prueba"), sin "- cédula", y
+    # con el patrón de arriba nunca les salía el evento. Se reconoce también el
+    # nombre exacto como token completo de la lista (", " a ambos lados).
+    # Límite conocido: dos personas con el mismo nombre exacto se ven los
+    # eventos donde las nombraron.
+    from sqlalchemy import false as sa_false
+    me_name = str(current_user.name or "").strip()
+    name_like = me_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    participants_wrapped = func.concat(', ', func.coalesce(BitacoraLogsSimple.participantes, ''), ', ')
+    por_nombre = (participants_wrapped.like(f"%, {name_like}, %", escape="\\")
+                  if me_name else sa_false())
+
     try:
         logs = (
             db.query(BitacoraLogsSimple)
@@ -8443,6 +8458,7 @@ def get_bitacora_eventos_by_user(db: Session, current_user: User):
                     BitacoraLogsSimple.registrado_por == me_label,
                     BitacoraLogsSimple.registrado_por.like(suffix_pattern, escape="\\"),
                     participants_with_trailing.like(f"%- {doc_like}, %", escape="\\"),
+                    por_nombre,
                 )
             )
             .order_by(BitacoraLogsSimple.created_at.desc())
@@ -8959,7 +8975,7 @@ def generate_excel_with_repeaters(data: dict) -> BytesIO:
         Limpia el nombre de la hoja removiendo caracteres inválidos de Excel
         y limitando la longitud a 31 caracteres.
         
-        Caracteres no permitidos: : \ / ? * [ ]
+        Caracteres no permitidos: : \\ / ? * [ ]
         """
         # Caracteres no permitidos en nombres de hojas de Excel
         invalid_chars = [':', '\\', '/', '?', '*', '[', ']']

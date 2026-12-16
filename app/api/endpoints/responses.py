@@ -1881,6 +1881,18 @@ async def delete_response(
                 detail="No tienes permiso para eliminar esta respuesta",
             )
 
+        # Un registro enviado está «Cerrado · no se puede modificar»: quien lo
+        # diligenció ya no lo borra (antes podía, aunque estuviera aprobado y
+        # aunque hubiera creado registros en otros formatos). Solo un
+        # borrador. Admin/creador conservan el borrado (prueba de usuario
+        # novato, 16-dic-2026).
+        if not is_admin_or_creator and response.status != ResponseStatus.draft:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=("Este registro ya fue enviado y está cerrado: no se puede eliminar. "
+                        "Si hay un error, pide una corrección o habla con el administrador."),
+            )
+
         # Se borra el ÁRBOL completo: la respuesta y las que escribieron sus
         # aprobadores sobre ella (Response.parent_response_id).
         #
