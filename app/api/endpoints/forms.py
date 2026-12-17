@@ -4662,7 +4662,7 @@ def get_forms_by_category_endpoint(
         base_query = base_query.filter(~Form.id.in_(en_servicio))
 
     total_count = base_query.count()
-    forms = base_query.offset(offset).limit(page_size).all()
+    forms = base_query.order_by(Form.id.asc()).offset(offset).limit(page_size).all()  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
     total_pages = (total_count + page_size - 1) // page_size
     
     # Convertir a diccionarios manualmente
@@ -4752,7 +4752,7 @@ def get_user_forms_by_category_endpoint(
         base_query = base_query.filter(~Form.id.in_(en_servicio))
 
     total_count = base_query.count()
-    forms = base_query.offset(offset).limit(page_size).all()
+    forms = base_query.order_by(Form.id.asc()).offset(offset).limit(page_size).all()  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
     total_pages = (total_count + page_size - 1) // page_size
     
     # Convertir a diccionarios
@@ -4854,7 +4854,7 @@ def get_user_completed_forms_by_category_endpoint(
         base_query = base_query.filter(~Form.id.in_(en_servicio))
 
     total_count = base_query.count()
-    forms = base_query.offset(offset).limit(page_size).all()
+    forms = base_query.order_by(Form.id.asc()).offset(offset).limit(page_size).all()  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
     total_pages = (total_count + page_size - 1) // page_size
     
     # Convertir a diccionarios (mismo formato que user_forms)

@@ -1868,7 +1868,7 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
         if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
             base_query = base_query.filter(Form.id_category.is_(None))
         total_count = base_query.count()
-        forms = base_query.offset(offset).limit(page_size).all()
+        forms = base_query.order_by(Form.id.asc()).offset(offset).limit(page_size).all()  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
         result = []
         for form in forms:
             try:
@@ -2021,6 +2021,7 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
     # Obtener registros paginados
     forms = (
         base_query
+        .order_by(Form.id.asc())  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
         .offset(offset)
         .limit(page_size)
         .all()
@@ -2328,6 +2329,7 @@ def fetch_completed_forms_by_user(db: Session, user_id: int, page: int = 1, page
     # Obtener registros paginados
     completed_forms = (
         base_query
+        .order_by(Form.id.asc())  # orden fijo: sin él, OFFSET/LIMIT repite o salta formatos entre páginas
         .offset(offset)
         .limit(page_size)
         .all()
@@ -10609,7 +10611,8 @@ def search_forms_by_user(
         .order_by(
             # Priorizar coincidencia exacta en título
             func.length(Form.title).asc(),
-            Form.title.asc()
+            Form.title.asc(),
+            Form.id.asc(),   # desempate: dos formatos con el mismo título no se cruzan entre páginas
         )
         .offset((page - 1) * page_size)
         .limit(page_size)
