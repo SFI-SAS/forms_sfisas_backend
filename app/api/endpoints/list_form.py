@@ -9,7 +9,7 @@ from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
 from datetime import datetime
 from starlette.concurrency import run_in_threadpool
-from app.api.controllers.excel_form_exporter import generate_form_excel
+from app.api.controllers.excel_form_exporter import generate_form_excel, generate_form_excel_many
 from app.api.controllers.pdf_form_exporter import FormPdfExporter
 from app.core.security import get_current_user, require_roles
 from app.crud import _serialize_answers
@@ -234,20 +234,29 @@ async def get_form_fields(
     
     # Parsear form_design para crear un mapa de id_question -> label
     label_map = {}
+
+    def _recorrer(nodo):
+        # Los campos dentro de layouts y repetidores están anidados; antes solo se
+        # miraba el primer nivel y esos campos salían con su nombre técnico ("913_…").
+        if isinstance(nodo, list):
+            for x in nodo:
+                _recorrer(x)
+        elif isinstance(nodo, dict):
+            question_id = nodo.get("id_question")
+            props = nodo.get("props") if isinstance(nodo.get("props"), dict) else {}
+            label = props.get("label") or ""
+            if question_id and isinstance(label, str) and label.strip():
+                try:
+                    label_map.setdefault(int(question_id), label.strip())
+                except (TypeError, ValueError):
+                    pass
+            for v in nodo.values():
+                if isinstance(v, (list, dict)):
+                    _recorrer(v)
+
     if form.form_design:
         # form_design ya está deserializado como dict/list gracias a AutoJSON
-        design_elements = form.form_design if isinstance(form.form_design, list) else []
-        
-        for element in design_elements:
-            # Verificar que sea un elemento válido con id_question
-            if isinstance(element, dict) and "id_question" in element:
-                question_id = element.get("id_question")
-                # Extraer el label desde props
-                props = element.get("props", {})
-                label = props.get("label", "")
-                
-                if question_id and label:
-                    label_map[question_id] = label
+        _recorrer(form.form_design)
     
     fields = []
     for question in form.questions:
@@ -270,7 +279,15 @@ async def get_form_fields(
             ]
         
         fields.append(field_info)
-    
+
+    # Si dos campos comparten etiqueta (dos "VLR UNIT"), se agrega el nombre para distinguirlos.
+    from collections import Counter
+    repetidas = {t for t, n in Counter(f["text"] for f in fields).items() if n > 1}
+    nombres = {q.id: q.question_text for q in form.questions}
+    for f in fields:
+        if f["text"] in repetidas and nombres.get(f["id"]) and nombres[f["id"]] != f["text"]:
+            f["text"] = f"{f['text']} ({nombres[f['id']]})"
+
     return {
         "form_id": form_id,
         "form_title": form.title,
@@ -556,7 +573,7 @@ def _parse_naive_dt(dt_str):
 # ─────────────────────────────────────────────────────────────────────────────
 # _generate_visual_export — reemplaza la función existente completa
 # ─────────────────────────────────────────────────────────────────────────────
-def _generate_visual_export(db, the_form, form_design, style_config, fmt, date_filter, selected_fields):
+def _generate_visual_export(db, the_form, form_design, style_config, fmt, date_filter, selected_fields, conditions=None):
     import io
     import html as _html_mod
     from sqlalchemy.orm import joinedload
@@ -570,15 +587,15 @@ def _generate_visual_export(db, the_form, form_design, style_config, fmt, date_f
     # ── Filtro de fecha ───────────────────────────────────────────────────────
     query = db.query(ResponseModel).filter(ResponseModel.form_id == the_form.id)
     if date_filter:
-        from_dt = _parse_naive_dt(getattr(date_filter, "from_date", None))
-        _to_raw = getattr(date_filter, "to_date", None)
-        to_dt   = _parse_naive_dt(_to_raw)
-        if to_dt and isinstance(_to_raw, str) and len(_to_raw.strip()) == 10:
-            to_dt = to_dt.replace(hour=23, minute=59, second=59, microsecond=999999)  # fecha sola = día entero
-        if from_dt:
-            query = query.filter(ResponseModel.submitted_at >= from_dt)
-        if to_dt:
-            query = query.filter(ResponseModel.submitted_at <= to_dt)
+        # El esquema DateFilter trae start_date/end_date (end_date ya llega al final del día).
+        # Antes se leían from_date/to_date, que no existen: el filtro de fecha se ignoraba.
+        if date_filter.start_date:
+            query = query.filter(ResponseModel.submitted_at >= date_filter.start_date)
+        if date_filter.end_date:
+            query = query.filter(ResponseModel.submitted_at <= date_filter.end_date)
+    # Condiciones personalizadas (antes esta ruta las ignoraba y exportaba todo).
+    if conditions:
+        query = apply_smart_conditions(query, conditions, [the_form.id], db)
 
     all_responses = query.order_by(ResponseModel.submitted_at.desc()).all()
     if not all_responses:
@@ -682,25 +699,26 @@ table {{ border-collapse: collapse; }} img {{ max-width: 100%; }}
     elif fmt == DownloadFormat.excel:
   
 
-        resp        = all_responses[0]
-        answers_orm = (
-            db.query(AnswerModel)
-            .options(joinedload(AnswerModel.question))
-            .filter(AnswerModel.response_id == resp.id)
-            .all()
-        )
-        # _serialize_answers recibe form_design COMPLETO
-        answers = _serialize_answers(answers_orm, db, the_form.id, form_design)
+        # Una hoja por respuesta (antes solo salía la más reciente).
+        respuestas = []
+        for resp in all_responses:
+            answers_orm = (
+                db.query(AnswerModel)
+                .options(joinedload(AnswerModel.question))
+                .filter(AnswerModel.response_id == resp.id)
+                .all()
+            )
+            # _serialize_answers recibe form_design COMPLETO
+            answers = _serialize_answers(answers_orm, db, the_form.id, form_design)
+            respuestas.append((answers, str(resp.submitted_at)[:19], resp.id))
 
-        buf = generate_form_excel(
+        buf = generate_form_excel_many(
             form_design=filtered_design,  # ← filtrado
-            answers=answers,
+            respuestas=respuestas,
             style_config=style_config,
             form_title=the_form.title,
-            submitted_at=str(resp.submitted_at)[:19],
-            response_id=resp.id,
         )
-        filename = f"Respuesta_{resp.id}_{the_form.title.replace(' ', '_')}.xlsx"
+        filename = f"Respuestas_{the_form.title.replace(' ', '_')}.xlsx"
         return {
             "output": buf,
             "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -760,6 +778,7 @@ async def generate_download(
             request.format,
             request.date_filter,            # ← filtro de fecha aplicado
             request.selected_fields or [],  # ← campos seleccionados aplicados
+            request.conditions or [],       # ← condiciones personalizadas
         )
 
         if error_msg:

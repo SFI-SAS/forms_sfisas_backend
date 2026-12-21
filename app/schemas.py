@@ -70,6 +70,9 @@ class UserTokenOut(BaseModel):
     user_type: UserType
     num_document: Optional[str] = None
     telephone: Optional[str] = None
+    # (19-dic) La Bitácora lo lee de aquí para mostrar «Formatos diligenciados» y todos los
+    # eventos; al restringir el schema se había quedado fuera y nadie veía esa pestaña.
+    asign_bitacora: Optional[bool] = None
 
     class Config:
         from_attributes = True

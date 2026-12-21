@@ -5956,6 +5956,10 @@ def _movimiento_to_number(value):
         return None
     es_porcentaje = "%" in s
     s = s.replace("%", "")
+    # Un código de moneda son 3 letras solas ("COP $ 12.000", "12000COP"). Otras letras,
+    # o un guion después, son un código ("PED-1001"), no una cifra: antes daba -1001.
+    if re.search(r"[A-Z]", re.sub(r"(?<![A-Z])[A-Z]{3}(?![A-Z-])", "", s)):
+        return None
     s = re.sub(r"[A-Z]{3}", "", s)
     s = re.sub(r"[$€£¥₹\s]", "", s)
     if s == "":

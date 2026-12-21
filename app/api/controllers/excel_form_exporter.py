@@ -1125,3 +1125,38 @@ def generate_form_excel(
         submitted_at=submitted_at,
         response_id=response_id,
     ).generate()
+
+def generate_form_excel_many(
+    form_design: list,
+    respuestas: list,
+    style_config: Optional[dict] = None,
+    form_title: str = "",
+) -> BytesIO:
+    """Un libro con una hoja por respuesta, cada una con el mismo diseño que
+    generate_form_excel. `respuestas` es una lista de (answers, submitted_at, response_id).
+    Antes la descarga «con diseño» en Excel solo traía la respuesta más reciente."""
+    if openpyxl is None:
+        raise RuntimeError("openpyxl no instalado: pip install openpyxl")
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for answers, submitted_at, response_id in respuestas:
+        exp = FormExcelExporter(
+            form_design=form_design,
+            answers=answers,
+            style_config=style_config,
+            form_title=form_title,
+            submitted_at=submitted_at,
+            response_id=response_id,
+        )
+        exp._wb = wb
+        exp._ws = wb.create_sheet(title=f"Respuesta {response_id}"[:31])
+        exp._row = 1
+        exp._write_header()
+        exp._write_all_fields()
+        exp._write_footer()
+        exp._setup_columns()
+        exp._ws.freeze_panes = "A2"
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf

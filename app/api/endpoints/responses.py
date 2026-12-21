@@ -2273,6 +2273,17 @@ def _exigir_acceso_conversacion(db: Session, evento_id: int, user: User) -> None
             if any(p.endswith(me_token) for p in partes):
                 return
 
+    # (19-dic) La pantalla guarda a los participantes SOLO con el nombre ("Carlos Pérez"),
+    # así que el participante veía el evento en su lista (mis-eventos ya acepta el nombre
+    # exacto, prueba novato 16-dic B1) pero al responder recibía 403. Misma regla aquí,
+    # con el mismo límite conocido: dos personas con el mismo nombre exacto.
+    nombre = str(user.name or "").strip()
+    if nombre:
+        for ev in eventos:
+            partes = [p.strip() for p in (ev.participantes or "").split(",")]
+            if nombre in partes:
+                return
+
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="No participas en esta conversación de la bitácora.",
