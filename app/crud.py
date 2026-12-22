@@ -1863,6 +1863,9 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
             db.query(Form)
             .options(defer(Form.form_design), joinedload(Form.category))
             .filter(Form.is_enabled.is_(True))
+            # Un borrador (o uno enviado a aprobación) no se diligencia aunque esté
+            # habilitado: ArIA habilitaba sus borradores y salían aquí.
+            .filter(Form.form_status.notin_([FormStatus.borrador, FormStatus.enviado]))
             .distinct()
         )
         if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
@@ -2013,6 +2016,10 @@ def get_forms_by_user(db: Session, user_id: int, page: int = 1, page_size: int =
             .distinct()
         )
     
+    # Borradores y enviados a aprobación no se diligencian: salen en Editar formato
+    # → Borradores, no aquí (antes el dueño veía los suyos en Diligenciar).
+    base_query = base_query.filter(Form.form_status.notin_([FormStatus.borrador, FormStatus.enviado]))
+
     # Contar total de registros
     if sin_carpeta:  # Inicio del explorador: solo formatos que no están en ninguna carpeta
         base_query = base_query.filter(Form.id_category.is_(None))
@@ -2116,7 +2123,8 @@ def get_forms_by_user_summary(db: Session, user_id: int):
                 Form.id.in_(profile_form_ids),
                 Form.id_category.in_(profile_category_ids),
                 Form.id.in_(activity_form_ids),
-            )
+            ),
+            Form.form_status.notin_([FormStatus.borrador, FormStatus.enviado]),
         )
         .distinct()
         .all()
@@ -10502,6 +10510,8 @@ def search_forms_by_user(
     from app.models import FormStatus
     if not include_drafts:
         query = query.filter(Form.is_enabled == True)
+        # Un borrador habilitado (lo hacía ArIA) tampoco se diligencia.
+        query = query.filter(Form.form_status != FormStatus.borrador)
     # Ocultar enviados de la lista principal (van en "Pendientes de aprobación")
     query = query.filter(Form.form_status != FormStatus.enviado)
 
