@@ -9878,6 +9878,18 @@ def sanitize_template_design(design: list) -> list:
         if 'children' in new_item and isinstance(new_item['children'], list):
             new_item['children'] = [process_item(child) for child in new_item['children']]
 
+        # Layouts dentro de un repetidor (props.grupos, 23-dic): nombran a sus
+        # campos por id, así que se pasan a los ids nuevos. Sin esto, la copia
+        # quedaba con los campos sueltos.
+        grupos = (new_item.get('props') or {}).get('grupos')
+        if new_item.get('type') == 'repeater' and isinstance(grupos, list):
+            new_item['props']['grupos'] = [
+                {**g, 'id': str(uuid4()),
+                 'campos': [id_mapping.get(c, c) for c in (g.get('campos') or [])]}
+                if isinstance(g, dict) else g
+                for g in grupos
+            ]
+
         return new_item
 
     return [process_item(item) for item in design]
