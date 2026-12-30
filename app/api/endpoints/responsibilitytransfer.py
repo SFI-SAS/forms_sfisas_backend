@@ -29,6 +29,12 @@ class SpecificTransferRequest(BaseModel):
         'schedules', 'approvals', 'notifications', 'moderators', 'pending_approvals'
     ]
 
+class ReceivedTransferRequest(BaseModel):
+    from_user_id: int
+    to_user_id: int
+    # De quién venía lo que se va a pasar.
+    original_user_id: int
+
 class BatchTransferRequest(BaseModel):
     transfers: List[Dict[str, Any]]
 
@@ -55,7 +61,8 @@ async def transfer_responsibilities(
         service = ResponsibilityTransferService(db)
         result = service.transfer_all_responsibilities(
             request.from_user_id,
-            request.to_user_id
+            request.to_user_id,
+            current_user.id,
         )
         return result
     except HTTPException:
@@ -96,7 +103,8 @@ async def transfer_specific_responsibilities(
             request.from_user_id,
             request.to_user_id,
             request.form_ids,
-            request.responsibility_types
+            request.responsibility_types,
+            current_user.id,
         )
         return result
     except HTTPException:
@@ -110,6 +118,22 @@ async def transfer_specific_responsibilities(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
         logger.exception("Falló la transferencia de responsabilidades")
+        raise HTTPException(status_code=400, detail="No se pudo procesar la solicitud")
+
+@router.post("/transfer-received-responsibilities")
+def transfer_received_responsibilities(
+    request: ReceivedTransferRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserType.admin])),
+):
+    """Pasa solo lo que una persona había recibido de otra. Lo suyo se queda con ella."""
+    try:
+        return ResponsibilityTransferService(db).transfer_received_responsibilities(
+            request.from_user_id, request.to_user_id, request.original_user_id, current_user.id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Falló la transferencia de lo recibido")
         raise HTTPException(status_code=400, detail="No se pudo procesar la solicitud")
 
 @router.get("/user-responsibilities/{user_id}")

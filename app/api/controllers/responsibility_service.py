@@ -1,10 +1,16 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, false as sa_false, select
+from sqlalchemy import and_, func, inspect as sa_inspect
+from collections import defaultdict
+from copy import deepcopy
 from typing import List, Dict, Any
 import logging
 from datetime import datetime
 
-from app.models import ApprovalStatus, Form, FormApproval, FormApprovalNotification, FormModerators, FormSchedule, Response, ResponseApproval, User
+from app.models import (
+    ApprovalStatus, Form, FormApproval, FormApprovalFieldAccess, FormApprovalNotification, FormModerators,
+    FormSchedule, Response, ResponseApproval, ResponsibilityTransfer, ResponsibilityTransferItem, User,
+)
+
 class ResponsibilityTransferService:
     """
     Servicio para transferir responsabilidades de un usuario a otro
@@ -14,371 +20,266 @@ class ResponsibilityTransferService:
         self.db = db
         self.logger = logging.getLogger(__name__)
     
-    # ── Acotar a unos formatos ─────────────────────────────────────────
+    # ── El motor ───────────────────────────────────────────────────────
     #
-    # Todos los `_transfer_*` aceptan `form_ids`: None = todos (la
-    # transferencia completa), una lista = SOLO esos. Antes se intentaba al
-    # reves —pasando los formatos a EXCLUIR—, lo que obligaba a construir una
-    # lista con todos los formatos del sistema menos los pedidos.
+    # Todo se mueve por aquí, y de cada cosa queda anotado de quién era al
+    # principio (responsibility_transfer_items). Así, si Daniel le pasa lo suyo
+    # a Fredis, después se puede pasar a otra persona SOLO lo de Daniel.
+    #
+    # Una responsabilidad se reconoce por su clave (tipo, formato, respuesta,
+    # detalle) y no por el id de su fila: editar un formato recrea las filas.
 
-    def _acotar_a_formatos(self, consulta, columna_form_id, form_ids):
-        """Aplica el filtro por formato, si lo hay."""
-        if form_ids is None:
-            return consulta
-        if not form_ids:
-            # Lista vacia: no hay nada que transferir. Se devuelve una
-            # consulta que no encuentra nada, no "todos".
-            return consulta.filter(sa_false())
-        return consulta.filter(columna_form_id.in_(form_ids))
+    TIPOS = ('schedules', 'approvals', 'notifications', 'moderators', 'pending_approvals')
+    _TABLAS = {
+        'schedules': (FormSchedule, lambda x: x.frequency_type),
+        'approvals': (FormApproval, lambda x: x.sequence_number),
+        'notifications': (FormApprovalNotification, lambda x: x.notify_on),
+        'moderators': (FormModerators, lambda x: ''),
+    }
 
-    def transfer_all_responsibilities(
-        self, 
-        from_user_id: int, 
-        to_user_id: int
+    def _filas_de(self, user_id: int) -> Dict[tuple, list]:
+        """Lo que tiene hoy una persona, por clave. De las aprobaciones de
+        respuestas, solo las PENDIENTES: las resueltas son historia."""
+        filas = defaultdict(list)
+        for tipo, (modelo, detalle) in self._TABLAS.items():
+            for x in self.db.query(modelo).filter(modelo.user_id == user_id).order_by(modelo.id):
+                filas[(tipo, x.form_id, None, str(detalle(x)))].append(x)
+        pendientes = (
+            self.db.query(ResponseApproval, Response.form_id)
+            .join(Response, Response.id == ResponseApproval.response_id)
+            .filter(ResponseApproval.user_id == user_id, ResponseApproval.status == ApprovalStatus.pendiente)
+            .order_by(ResponseApproval.id)
+        )
+        for x, form_id in pendientes:
+            filas[('pending_approvals', form_id, x.response_id, str(x.sequence_number))].append(x)
+        return filas
+
+    def _recibido_de_otros(self, user_id: int) -> Dict[tuple, list]:
+        """Lo que le pasaron y no ha vuelto a pasar, por clave. Lo que era suyo
+        y le devolvieron no cuenta: vuelve a ser suyo."""
+        recibido = defaultdict(list)
+        items = (
+            self.db.query(ResponsibilityTransferItem)
+            .join(ResponsibilityTransfer, ResponsibilityTransfer.id == ResponsibilityTransferItem.transfer_id)
+            .filter(
+                ResponsibilityTransfer.to_user_id == user_id,
+                ResponsibilityTransferItem.passed_transfer_id.is_(None),
+                ResponsibilityTransferItem.original_user_id != user_id,
+            )
+            .order_by(ResponsibilityTransferItem.id)
+        )
+        for i in items:
+            recibido[(i.kind, i.form_id, i.response_id, i.detail)].append(i)
+        return recibido
+
+    @staticmethod
+    def _procedencia(clave: tuple, filas: list, recibido: Dict[tuple, list]):
+        """(items recibidos, es heredada, es propia) de una responsabilidad.
+
+        Una respuesta que llegó DESPUÉS de la transferencia no tiene anotación
+        propia: se hereda del paso de aprobación por el que le tocó."""
+        items, heredada = recibido.get(clave, []), False
+        tipo, form_id, _, detalle = clave
+        if not items and tipo == 'pending_approvals' and not filas[0].dynamic_source_element_id:
+            items = recibido.get(('approvals', form_id, None, detalle), [])
+            heredada = bool(items)
+        return items, heredada, not items or any(i.already_had for i in items)
+
+    def _transferir(
+        self,
+        from_user_id: int,
+        to_user_id: int,
+        hecho_por: int = None,
+        form_ids: List[int] = None,
+        tipos: List[str] = None,
+        origen_id: int = None,
     ) -> Dict[str, Any]:
-        """
-        Transfiere todas las responsabilidades de un usuario a otro
-        Automáticamente detecta duplicados y los maneja inteligentemente
-        
-        Args:
-            from_user_id: ID del usuario que transfiere
-            to_user_id: ID del usuario que recibe
-        
-        Returns:
-            Dict con el resumen de la transferencia
-        """
-        try:
-            # Validar que los usuarios existan
-            from_user = self.db.query(User).filter(User.id == from_user_id).first()
-            to_user = self.db.query(User).filter(User.id == to_user_id).first()
-            
-            if not from_user or not to_user:
-                raise ValueError("Uno o ambos usuarios no existen")
-            
-            transfer_summary = {
-                "from_user": from_user.name,
-                "to_user": to_user.name,
-                "transferred": {
-                    "schedules": 0,
-                    "approvals": 0,
-                    "notifications": 0,
-                    "moderators": 0,
-                    # Aprobaciones PENDIENTES de respuestas ya enviadas. Sin
-                    # esto, esas respuestas se quedaban esperando a alguien que
-                    # ya no tiene el cargo, sin forma de desatascarlas.
-                    "pending_approvals": 0
-                },
-                "skipped_duplicates": {
-                    "schedules": 0,
-                    "approvals": 0,
-                    "notifications": 0,
-                    "moderators": 0,
-                    "pending_approvals": 0
-                },
-                # Avisos de cosas que se movieron pero hay que mirar a mano.
-                "warnings": {
-                    # Pendientes que exigen firma FACIAL: el que las reciba
-                    # tiene que tener registro facial o no podra aprobarlas.
-                    "pending_approvals_facial": 0,
-                    # Recibidores que colgaban del usuario que se va y ahora
-                    # cuelgan del que llega.
-                    "receiver_chains_rewired": 0
-                },
-                "details": []
-            }
-            
-            # 1. Transferir FormSchedule
-            schedules_result = self._transfer_form_schedules(from_user_id, to_user_id)
-            transfer_summary["transferred"]["schedules"] = schedules_result["transferred"]
-            transfer_summary["skipped_duplicates"]["schedules"] = schedules_result["skipped"]
-            
-            # 2. Transferir FormApproval
-            approvals_result = self._transfer_form_approvals(from_user_id, to_user_id)
-            transfer_summary["transferred"]["approvals"] = approvals_result["transferred"]
-            transfer_summary["skipped_duplicates"]["approvals"] = approvals_result["skipped"]
-            
-            # 3. Transferir FormApprovalNotification
-            notifications_result = self._transfer_form_notifications(from_user_id, to_user_id)
-            transfer_summary["transferred"]["notifications"] = notifications_result["transferred"]
-            transfer_summary["skipped_duplicates"]["notifications"] = notifications_result["skipped"]
-            
-            # 4. Transferir FormModerators
-            moderators_result = self._transfer_form_moderators(from_user_id, to_user_id)
-            transfer_summary["transferred"]["moderators"] = moderators_result["transferred"]
-            transfer_summary["skipped_duplicates"]["moderators"] = moderators_result["skipped"]
+        """Pasa responsabilidades y devuelve el resumen. No confirma.
 
-            # 5. Transferir las aprobaciones PENDIENTES
-            pendientes_result = self._transfer_pending_response_approvals(
-                from_user_id, to_user_id
-            )
-            transfer_summary["transferred"]["pending_approvals"] = pendientes_result["transferred"]
-            transfer_summary["skipped_duplicates"]["pending_approvals"] = pendientes_result["skipped"]
-            transfer_summary["warnings"]["pending_approvals_facial"] = pendientes_result["facial"]
-            transfer_summary["warnings"]["receiver_chains_rewired"] = pendientes_result["chains"]
-            
-            self.db.commit()
-            
-            self.logger.info(f"Transferencia completada: {transfer_summary}")
-            return transfer_summary
-            
-        except Exception as e:
-            self.db.rollback()
-            self.logger.error(f"Error en transferencia: {str(e)}")
-            raise e
-    
-    def _transfer_form_schedules(
-        self,
-        from_user_id: int,
-        to_user_id: int,
-        form_ids: List[int] = None,
-    ) -> Dict[str, int]:
+        form_ids: None = todos los formatos; una lista = SOLO esos.
+        origen_id: None = todo lo suyo; un usuario = SOLO lo que venía de él. Lo
+        que además era propio, o le llegó también de otra persona, se copia al
+        destino en vez de quitárselo.
         """
-        Transfiere FormSchedule automáticamente detectando duplicados
-        """
-        # Obtener schedules del usuario origen
-        schedules_to_transfer = self._acotar_a_formatos(
-            self.db.query(FormSchedule).filter(FormSchedule.user_id == from_user_id),
-            FormSchedule.form_id, form_ids,
-        ).all()
-        
-        transferred_count = 0
-        skipped_count = 0
-        
-        for schedule in schedules_to_transfer:
-            # Verificar si ya existe en el usuario destino
-            existing = self.db.query(FormSchedule).filter(
-                and_(
-                    FormSchedule.form_id == schedule.form_id,
-                    FormSchedule.user_id == to_user_id,
-                    FormSchedule.frequency_type == schedule.frequency_type
-                )
-            ).first()
-            
-            if not existing:
-                # Transferir cambiando el user_id
-                schedule.user_id = to_user_id
-                transferred_count += 1
-                self.logger.info(f"Transferido FormSchedule: form_id={schedule.form_id}, frequency={schedule.frequency_type}")
-            else:
-                # Ya existe, eliminar el del usuario origen
-                self.logger.info(f"Eliminado FormSchedule duplicado: form_id={schedule.form_id} (ya existe en destino)")
-                self.db.delete(schedule)
-                skipped_count += 1
-        
-        return {"transferred": transferred_count, "skipped": skipped_count}
-    
-    def _transfer_form_approvals(
-        self,
-        from_user_id: int,
-        to_user_id: int,
-        form_ids: List[int] = None,
-    ) -> Dict[str, int]:
-        """
-        Transfiere FormApproval permitiendo duplicados por sequence_number diferente
-        """
-        # Obtener approvals del usuario origen
-        approvals_to_transfer = self._acotar_a_formatos(
-            self.db.query(FormApproval).filter(FormApproval.user_id == from_user_id),
-            FormApproval.form_id, form_ids,
-        ).all()
-        
-        transferred_count = 0
-        skipped_count = 0
-        
-        for approval in approvals_to_transfer:
-            # Verificar si ya existe exactamente la misma combinación
-            existing = self.db.query(FormApproval).filter(
-                and_(
-                    FormApproval.form_id == approval.form_id,
-                    FormApproval.user_id == to_user_id,
-                    FormApproval.sequence_number == approval.sequence_number
-                )
-            ).first()
-            
-            if not existing:
-                # Transferir cambiando el user_id
-                approval.user_id = to_user_id
-                transferred_count += 1
-                self.logger.info(f"Transferido FormApproval: form_id={approval.form_id}, sequence={approval.sequence_number}")
-            else:
-                # Existe exactamente igual, eliminar el del usuario origen
-                self.logger.info(f"Eliminado FormApproval duplicado: form_id={approval.form_id}, sequence={approval.sequence_number}")
-                self.db.delete(approval)
-                skipped_count += 1
-        
-        return {"transferred": transferred_count, "skipped": skipped_count}
-    
-    def _transfer_form_notifications(
-        self,
-        from_user_id: int,
-        to_user_id: int,
-        form_ids: List[int] = None,
-    ) -> Dict[str, int]:
-        """
-        Transfiere FormApprovalNotification automáticamente detectando duplicados
-        """
-        # Obtener notifications del usuario origen
-        notifications_to_transfer = self._acotar_a_formatos(
-            self.db.query(FormApprovalNotification).filter(
-                FormApprovalNotification.user_id == from_user_id
-            ),
-            FormApprovalNotification.form_id, form_ids,
-        ).all()
-        
-        transferred_count = 0
-        skipped_count = 0
-        
-        for notification in notifications_to_transfer:
-            # Verificar si ya existe en el usuario destino
-            existing = self.db.query(FormApprovalNotification).filter(
-                and_(
-                    FormApprovalNotification.form_id == notification.form_id,
-                    FormApprovalNotification.user_id == to_user_id,
-                    FormApprovalNotification.notify_on == notification.notify_on
-                )
-            ).first()
-            
-            if not existing:
-                # Transferir cambiando el user_id
-                notification.user_id = to_user_id
-                transferred_count += 1
-                self.logger.info(f"Transferido FormApprovalNotification: form_id={notification.form_id}, notify_on={notification.notify_on}")
-            else:
-                # Ya existe, eliminar el del usuario origen
-                self.logger.info(f"Eliminado FormApprovalNotification duplicado: form_id={notification.form_id}")
-                self.db.delete(notification)
-                skipped_count += 1
-        
-        return {"transferred": transferred_count, "skipped": skipped_count}
-    
-    def _transfer_form_moderators(
-        self,
-        from_user_id: int,
-        to_user_id: int,
-        form_ids: List[int] = None,
-    ) -> Dict[str, int]:
-        """
-        Transfiere FormModerators automáticamente detectando duplicados
-        """
-        # Obtener moderators del usuario origen
-        moderators_to_transfer = self._acotar_a_formatos(
-            self.db.query(FormModerators).filter(FormModerators.user_id == from_user_id),
-            FormModerators.form_id, form_ids,
-        ).all()
-        
-        transferred_count = 0
-        skipped_count = 0
-        
-        for moderator in moderators_to_transfer:
-            # Verificar si ya existe en el usuario destino
-            existing = self.db.query(FormModerators).filter(
-                and_(
-                    FormModerators.form_id == moderator.form_id,
-                    FormModerators.user_id == to_user_id
-                )
-            ).first()
-            
-            if not existing:
-                # Transferir cambiando el user_id
-                moderator.user_id = to_user_id
-                moderator.assigned_at = datetime.now()  # Actualizar fecha de asignación
-                transferred_count += 1
-                self.logger.info(f"Transferido FormModerators: form_id={moderator.form_id}")
-            else:
-                # Ya existe, eliminar el del usuario origen
-                self.logger.info(f"Eliminado FormModerators duplicado: form_id={moderator.form_id}")
-                self.db.delete(moderator)
-                skipped_count += 1
-        
-        return {"transferred": transferred_count, "skipped": skipped_count}
-    
-    def _transfer_pending_response_approvals(
-        self,
-        from_user_id: int,
-        to_user_id: int,
-        form_ids: List[int] = None,
-    ) -> Dict[str, int]:
-        """Pasa al usuario destino las aprobaciones que siguen PENDIENTES.
+        if from_user_id == to_user_id:
+            raise ValueError("Elige a una persona distinta para recibir")
+        from_user = self.db.query(User).filter(User.id == from_user_id).first()
+        to_user = self.db.query(User).filter(User.id == to_user_id).first()
+        if not from_user or not to_user:
+            raise ValueError("Uno o ambos usuarios no existen")
+        if not to_user.is_active:
+            raise ValueError(f"{to_user.name} está desactivado y no puede recibir responsabilidades")
 
-        Solo las pendientes. Las que ya se aprobaron o se rechazaron son
-        historia: dicen quién firmó qué y cuándo, y reescribirlas sería falsear
-        lo que pasó. Por eso aquí no se tocan.
+        tipos = list(self.TIPOS) if tipos is None else tipos
+        transferidas, repetidas = {t: 0 for t in self.TIPOS}, {t: 0 for t in self.TIPOS}
+        # Dos transferencias a la vez sobre la misma persona se pisarían.
+        self.db.query(User.id).filter(User.id.in_([from_user_id, to_user_id])).order_by(User.id).with_for_update().all()
+        filas, recibido = self._filas_de(from_user_id), self._recibido_de_otros(from_user_id)
+        filas_destino, recibido_destino = self._filas_de(to_user_id), self._recibido_de_otros(to_user_id)
 
-        Devuelve, además de los contadores de siempre:
-          · `facial`: cuántas de las movidas exigen firma FACIAL. El que las
-            reciba necesita registro facial o no podrá aprobarlas, y eso no se
-            arregla solo.
-          · `chains`: cuántos recibidores colgaban del que se va y se
-            reengancharon al que llega (ver abajo).
-        """
-        consulta = self.db.query(ResponseApproval).filter(
-            ResponseApproval.user_id == from_user_id,
-            ResponseApproval.status == ApprovalStatus.pendiente,
-        )
-        if form_ids is not None:
-            # La aprobación no sabe de qué formato es: hay que ir por su
-            # respuesta.
-            if not form_ids:
-                consulta = consulta.filter(sa_false())
-            else:
-                respuestas = self.db.query(Response.id).filter(
-                    Response.form_id.in_(form_ids)
-                ).subquery()
-                consulta = consulta.filter(
-                    ResponseApproval.response_id.in_(select(respuestas.c.id))
-                )
-        pendientes = consulta.all()
+        registro = ResponsibilityTransfer(from_user_id=from_user_id, to_user_id=to_user_id, created_by=hecho_por)
+        self.db.add(registro)
+        self.db.flush()
 
-        transferred_count = 0
-        skipped_count = 0
-        facial_count = 0
-        respuestas_tocadas = set()
-
-        for aprobacion in pendientes:
-            # ¿El destino ya es participante de esta respuesta en el mismo paso?
-            existente = self.db.query(ResponseApproval).filter(
-                and_(
-                    ResponseApproval.response_id == aprobacion.response_id,
-                    ResponseApproval.user_id == to_user_id,
-                    ResponseApproval.sequence_number == aprobacion.sequence_number,
-                    ResponseApproval.id != aprobacion.id,
-                )
-            ).first()
-
-            respuestas_tocadas.add(aprobacion.response_id)
-
-            if existente:
-                # Ya le toca a él en ese paso: la fila del origen sobra. Se
-                # borra, como hace el resto de la transferencia con los
-                # duplicados.
-                self.logger.info(
-                    "Eliminada aprobación pendiente duplicada: response_id=%s, paso=%s",
-                    aprobacion.response_id, aprobacion.sequence_number,
-                )
-                self.db.delete(aprobacion)
-                skipped_count += 1
+        facial, respuestas, formatos_aprobados = 0, set(), set()
+        for clave, xs in filas.items():
+            tipo, form_id, response_id, detalle = clave
+            if tipo not in tipos or (form_ids is not None and form_id not in form_ids):
                 continue
+            items, heredada, propia = self._procedencia(clave, xs, recibido)
+            if origen_id is None:
+                pasan, conserva = items, False
+            else:
+                pasan = [i for i in items if i.original_user_id == origen_id]
+                conserva = propia or len(pasan) < len(items)
+                # Una respuesta nueva es una sola tarea: si el paso también es
+                # suyo, le queda a él.
+                if not pasan or (heredada and conserva):
+                    continue
 
-            aprobacion.user_id = to_user_id
-            if (aprobacion.firm_mode or "") == "facial":
-                facial_count += 1
-            transferred_count += 1
-            self.logger.info(
-                "Transferida aprobación pendiente: response_id=%s, paso=%s, papel=%s",
-                aprobacion.response_id, aprobacion.sequence_number,
-                aprobacion.participant_role,
-            )
+            ya_la_tiene = clave in filas_destino
+            if ya_la_tiene:
+                repetidas[tipo] += len(xs)
+                if not conserva:
+                    for x in xs:
+                        self.db.delete(x)
+            else:
+                transferidas[tipo] += len(xs)
+                for x in xs:
+                    if conserva:
+                        x = self._copia(x)
+                        self.db.add(x)
+                    x.user_id = to_user_id
+                    if tipo == 'moderators':
+                        x.assigned_at = datetime.now()
+                    if tipo == 'pending_approvals' and x.firm_mode == 'facial':
+                        facial += 1
+            if tipo == 'pending_approvals':
+                respuestas.add(response_id)
+            elif tipo == 'approvals':
+                formatos_aprobados.add(form_id)
 
-        chains = self._rewire_receiver_chains(
-            from_user_id, to_user_id, respuestas_tocadas
-        )
+            suyas = recibido_destino.get(clave, [])
+            propia_del_destino = ya_la_tiene and (not suyas or any(i.already_had for i in suyas))
+            origenes = {i.original_user_id for i in pasan}
+            if origen_id is None and propia:
+                origenes.add(from_user_id)
+            for origen in origenes:
+                self.db.add(ResponsibilityTransferItem(
+                    transfer_id=registro.id, kind=tipo, form_id=form_id, response_id=response_id, detail=detalle,
+                    original_user_id=origen, already_had=propia_del_destino,
+                ))
+            if not heredada:
+                for i in pasan:
+                    i.passed_transfer_id = registro.id
+
+        # La sesión no vacía sola (autoflush=False), y lo que sigue mira en la
+        # base qué le quedó a cada uno.
+        self.db.flush()
+        cadenas = self._rewire_receiver_chains(from_user_id, to_user_id, respuestas)
+        self._ajustar_formatos(from_user_id, to_user_id, formatos_aprobados)
+        self.db.flush()
 
         return {
-            "transferred": transferred_count,
-            "skipped": skipped_count,
-            "facial": facial_count,
-            "chains": chains,
+            "transfer_id": registro.id,
+            "from_user_id": from_user_id,
+            "to_user_id": to_user_id,
+            "from_user": from_user.name,
+            "to_user": to_user.name,
+            "transferred": transferidas,
+            "skipped_duplicates": repetidas,
+            "total": sum(transferidas.values()) + sum(repetidas.values()),
+            "warnings": {
+                # Exigen firma FACIAL: quien las recibe necesita registro facial
+                # o no podrá aprobarlas, y eso no se arregla solo.
+                "pending_approvals_facial": facial,
+                # Recibidores que colgaban del que se va y ahora cuelgan del que llega.
+                "receiver_chains_rewired": cadenas,
+            },
         }
+
+    @staticmethod
+    def _copia(fila):
+        columnas = [c.key for c in sa_inspect(type(fila)).column_attrs if c.key != 'id']
+        return type(fila)(**{c: deepcopy(getattr(fila, c)) for c in columnas})
+
+    def _ajustar_formatos(self, from_user_id: int, to_user_id: int, form_ids: set) -> None:
+        """Lo que va pegado al aprobador en la plantilla del formato: qué campos
+        ve o llena, y los recibidores que esperan por él."""
+        for form_id in form_ids:
+            aprueban = self.db.query(FormApproval).filter(FormApproval.form_id == form_id).all()
+            le_queda = any(a.user_id == from_user_id for a in aprueban)
+            campos = {c.user_id: c for c in self.db.query(FormApprovalFieldAccess).filter(
+                FormApprovalFieldAccess.form_id == form_id,
+                FormApprovalFieldAccess.user_id.in_([from_user_id, to_user_id]))}
+            config = campos.get(from_user_id)
+            if config and to_user_id not in campos:
+                if le_queda:
+                    config = self._copia(config)
+                    self.db.add(config)
+                config.user_id = to_user_id
+            if not le_queda:
+                for a in aprueban:
+                    self._cambiar_de_quien_recibe(a, from_user_id, to_user_id)
+
+    def _ejecutar(self, *args, **kwargs) -> Dict[str, Any]:
+        try:
+            resumen = self._transferir(*args, **kwargs)
+            self.db.commit()
+            self.logger.info("Transferencia completada: %s", resumen)
+            return resumen
+        except Exception as e:
+            self.db.rollback()
+            self.logger.error("Error en transferencia: %s", e)
+            raise
+
+    def transfer_all_responsibilities(self, from_user_id: int, to_user_id: int, hecho_por: int = None) -> Dict[str, Any]:
+        """Todo lo que tiene una persona, lo propio y lo que recibió de otras."""
+        return self._ejecutar(from_user_id, to_user_id, hecho_por)
+
+    def transfer_received_responsibilities(
+        self, from_user_id: int, to_user_id: int, origen_id: int, hecho_por: int = None
+    ) -> Dict[str, Any]:
+        """Solo lo que `from_user_id` tiene porque venía de `origen_id`."""
+        if not any(g["user_id"] == origen_id for g in self.get_received(from_user_id)):
+            raise ValueError("Esa persona ya no tiene nada recibido de quien elegiste. Actualiza la página")
+        return self._ejecutar(from_user_id, to_user_id, hecho_por, origen_id=origen_id)
+
+    def get_received(self, user_id: int) -> List[Dict[str, Any]]:
+        """Lo que hoy tiene y venía de otras personas, agrupado por quién era."""
+        recibido = self._recibido_de_otros(user_id)
+        if not recibido:
+            return []
+        grupos: Dict[int, Dict[str, Any]] = {}
+        for clave, xs in self._filas_de(user_id).items():
+            tipo, form_id, _, _ = clave
+            items, heredada, propia = self._procedencia(clave, xs, recibido)
+            origenes = {i.original_user_id for i in items}
+            conserva = propia or len(origenes) > 1
+            if heredada and conserva:
+                continue
+            for origen in origenes:
+                g = grupos.setdefault(origen, {"user_id": origen, "total": 0, "forms": {}, "transfers": set()})
+                g["total"] += len(xs)
+                g["transfers"].update(i.transfer_id for i in items if i.original_user_id == origen)
+                f = g["forms"].setdefault(form_id, {"id": form_id, "kinds": [], "keeps": False})
+                if tipo not in f["kinds"]:
+                    f["kinds"].append(tipo)
+                f["keeps"] = f["keeps"] or conserva
+        if not grupos:
+            return []
+        nombres = dict(self.db.query(User.id, User.name).filter(User.id.in_(grupos)).all())
+        titulos = dict(self.db.query(Form.id, Form.title).filter(
+            Form.id.in_({f for g in grupos.values() for f in g["forms"]})).all())
+        salida = []
+        for origen, g in grupos.items():
+            ultima = self.db.query(func.max(ResponsibilityTransfer.created_at)).filter(
+                ResponsibilityTransfer.id.in_(g["transfers"])).scalar()
+            formatos = sorted(({**f, "title": titulos.get(f["id"])} for f in g["forms"].values()),
+                              key=lambda f: (f["title"] or "").lower())
+            salida.append({"user_id": origen, "name": nombres.get(origen), "total": g["total"],
+                           "last_transfer_at": ultima, "forms": formatos})
+        return sorted(salida, key=lambda g: (g["name"] or "").lower())
 
     def _rewire_receiver_chains(
         self,
@@ -413,41 +314,30 @@ class ResponsibilityTransferService:
             ).all()
 
             for participante in participantes:
-                lista = getattr(participante, "receives_from_user_ids", None) or []
-                if not isinstance(lista, list):
-                    continue
-                # Los ids pueden venir como número o como texto según quién
-                # escribió la lista.
-                def mismo(x):
-                    try:
-                        return int(x) == int(from_user_id)
-                    except (TypeError, ValueError):
-                        return False
-                if not any(mismo(x) for x in lista):
-                    continue
-
-                nueva, vistos = [], set()
-                for x in lista:
-                    valor = to_user_id if mismo(x) else x
-                    try:
-                        clave = int(valor)
-                    except (TypeError, ValueError):
-                        clave = valor
-                    if clave in vistos:
-                        continue
-                    vistos.add(clave)
-                    nueva.append(valor)
-
-                # Se asigna una lista NUEVA: la columna es JSON y editarla en
-                # el sitio no se detecta como cambio.
-                participante.receives_from_user_ids = nueva
-                reenganchados += 1
-                self.logger.info(
-                    "Recibidor reenganchado: response_id=%s, usuario=%s",
-                    response_id, participante.user_id,
-                )
+                if self._cambiar_de_quien_recibe(participante, from_user_id, to_user_id):
+                    reenganchados += 1
+                    self.logger.info(
+                        "Recibidor reenganchado: response_id=%s, usuario=%s",
+                        response_id, participante.user_id,
+                    )
 
         return reenganchados
+
+    @staticmethod
+    def _cambiar_de_quien_recibe(participante, from_user_id: int, to_user_id: int) -> bool:
+        lista = participante.receives_from_user_ids or []
+        # Los ids pueden venir como número o como texto según quién escribió la lista.
+        if not isinstance(lista, list) or str(from_user_id) not in {str(x) for x in lista}:
+            return False
+        nueva = []
+        for x in lista:
+            valor = to_user_id if str(x) == str(from_user_id) else x
+            if str(valor) not in {str(y) for y in nueva}:
+                nueva.append(valor)
+        # Se asigna una lista NUEVA: la columna es JSON y editarla en el sitio
+        # no se detecta como cambio.
+        participante.receives_from_user_ids = nueva
+        return True
 
     def get_user_responsibilities(self, user_id: int) -> Dict[str, List]:
         """
@@ -595,6 +485,8 @@ class ResponsibilityTransferService:
                 "firm_mode": aprobacion.firm_mode,
             })
 
+        # Lo que le llegó de otras personas, para poder pasarlo por separado.
+        responsibilities["received"] = self.get_received(user_id)
         return responsibilities
 
     def transfer_specific_responsibilities(
@@ -602,91 +494,22 @@ class ResponsibilityTransferService:
         from_user_id: int,
         to_user_id: int,
         form_ids: List[int],
-        responsibility_types: List[str] = None
+        responsibility_types: List[str] = None,
+        hecho_por: int = None,
     ) -> Dict[str, Any]:
-        """Transfiere responsabilidades SOLO de los formatos indicados.
-
-        Args:
-            from_user_id: usuario que las suelta
-            to_user_id: usuario que las recibe
-            form_ids: los formatos a los que se acota (obligatorio)
-            responsibility_types: qué transferir. Por defecto, todo:
-                ['schedules', 'approvals', 'notifications', 'moderators',
-                 'pending_approvals']
-
-        Esta ruta nunca llegó a funcionar: calculaba la lista de formatos a
-        EXCLUIR y se la pasaba como tercer argumento a funciones que solo
-        aceptaban dos, así que reventaba con TypeError y el endpoint devolvía un
-        400 genérico. Además guardaba el diccionario de resultados entero donde
-        iba el contador.
-        """
-        # Todo lo que se puede transferir.
-        TIPOS = ('schedules', 'approvals', 'notifications', 'moderators',
-                 'pending_approvals')
-
-        if responsibility_types is None:
-            responsibility_types = list(TIPOS)
-
-        desconocidos = [t for t in responsibility_types if t not in TIPOS]
+        """Transfiere SOLO lo de los formatos indicados. `responsibility_types`
+        acota además el tipo; por defecto, todos (TIPOS)."""
+        desconocidos = [t for t in responsibility_types or [] if t not in self.TIPOS]
         if desconocidos:
             raise ValueError(
                 "Tipos de responsabilidad desconocidos: %s. Válidos: %s"
-                % (", ".join(desconocidos), ", ".join(TIPOS))
+                % (", ".join(desconocidos), ", ".join(self.TIPOS))
             )
-
-        from_user = self.db.query(User).filter(User.id == from_user_id).first()
-        to_user = self.db.query(User).filter(User.id == to_user_id).first()
-        if not from_user or not to_user:
-            raise ValueError("Uno o ambos usuarios no existen")
-
+        # Lista vacía no es «todos»: sería pasar mucho más de lo pedido.
         if not form_ids:
             raise ValueError("Hay que indicar al menos un formato")
-
-        transfer_summary = {
-            "from_user_id": from_user_id,
-            "to_user_id": to_user_id,
-            "from_user": from_user.name,
-            "to_user": to_user.name,
-            "form_ids": form_ids,
-            "responsibility_types": responsibility_types,
-            "transferred": {t: 0 for t in TIPOS},
-            "skipped_duplicates": {t: 0 for t in TIPOS},
-            "warnings": {
-                "pending_approvals_facial": 0,
-                "receiver_chains_rewired": 0,
-            },
-        }
-
-        trabajos = (
-            ('schedules', self._transfer_form_schedules),
-            ('approvals', self._transfer_form_approvals),
-            ('notifications', self._transfer_form_notifications),
-            ('moderators', self._transfer_form_moderators),
-            ('pending_approvals', self._transfer_pending_response_approvals),
-        )
-
-        try:
-            for tipo, hacer in trabajos:
-                if tipo not in responsibility_types:
-                    continue
-                # A cada uno se le pasan los formatos PEDIDOS; dentro, cada
-                # helper sabe por qué columna acotar.
-                resultado = hacer(from_user_id, to_user_id, form_ids)
-                transfer_summary["transferred"][tipo] = resultado["transferred"]
-                transfer_summary["skipped_duplicates"][tipo] = resultado["skipped"]
-                if tipo == 'pending_approvals':
-                    transfer_summary["warnings"]["pending_approvals_facial"] = resultado["facial"]
-                    transfer_summary["warnings"]["receiver_chains_rewired"] = resultado["chains"]
-
-            self.db.commit()
-            self.logger.info("Transferencia por formatos completada: %s", transfer_summary)
-            return transfer_summary
-
-        except Exception as e:
-            self.db.rollback()
-            self.logger.error("Error en transferencia por formatos: %s", e)
-            raise e
-
+        resumen = self._ejecutar(from_user_id, to_user_id, hecho_por, form_ids=form_ids, tipos=responsibility_types)
+        return {**resumen, "form_ids": form_ids, "responsibility_types": responsibility_types or list(self.TIPOS)}
 
     def transfer_responsibilities_batch(
         self,

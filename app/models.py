@@ -2069,3 +2069,31 @@ class FormVersionQuestion(Base):
     position = Column(Integer, nullable=False, default=0)
 
     form_version = relationship('FormVersion', back_populates='questions')
+
+
+class ResponsibilityTransfer(Base):
+    """Una vez que alguien le pasó responsabilidades a otra persona."""
+    __tablename__ = 'responsibility_transfers'
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    from_user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    to_user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    created_by = Column(BigInteger, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ResponsibilityTransferItem(Base):
+    """Cada responsabilidad movida, con la persona de quien era al principio.
+    Se identifica por tipo + formato + detalle y no por el id de su fila,
+    porque editar un formato recrea esas filas."""
+    __tablename__ = 'responsibility_transfer_items'
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    transfer_id = Column(BigInteger, ForeignKey('responsibility_transfers.id', ondelete='CASCADE'), nullable=False, index=True)
+    kind = Column(String(20), nullable=False)
+    form_id = Column(BigInteger, ForeignKey('forms.id', ondelete='CASCADE'), nullable=False)
+    response_id = Column(BigInteger, ForeignKey('responses.id', ondelete='CASCADE'), nullable=True)
+    detail = Column(String(60), nullable=False, default='', server_default='')
+    original_user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    # Quien la recibió ya la tenía por su cuenta: si la vuelve a pasar, la conserva.
+    already_had = Column(Boolean, nullable=False, default=False, server_default='false')
+    # NULL = quien la recibió la sigue teniendo.
+    passed_transfer_id = Column(BigInteger, ForeignKey('responsibility_transfers.id', ondelete='SET NULL'), nullable=True)
